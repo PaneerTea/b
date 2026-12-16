@@ -1,0 +1,132 @@
+EC2 KEY PAIR RECOVERY - MATCHED TO YOUR PRACTICAL 2 REPORT
+Exam question numbers: 1 and 14
+Reference workflow: Amazon Linux EC2, original key lost-key, replacement key new-key.
+
+OBJECTIVE
+Restore SSH access to the existing EC2 instance after losing its original private key. The original instance must not be terminated. Your Practical 2 report demonstrates two approaches: (1) EBS root-volume swap using a helper instance and (2) EC2 Instance Connect.
+
+IMPORTANT FACT
+AWS does not store a downloadable copy of the private key (.pem). The old lost-key.pem cannot be downloaded again. Create a new key pair and add its public key to the existing Linux user's authorized_keys file.
+
+REFERENCE CONFIGURATION FROM YOUR REPORT
+- Original instance: Amazon Linux, t4g.micro.
+- Original key-pair name: lost-key.
+- Replacement key-pair name: new-key.
+- SSH: TCP 22. The report initially had SSH open broadly for the demonstration and then restricted it to your own public IP (/32).
+- Method 1 uses the original EBS root volume and a temporary helper instance in the same Availability Zone.
+- Method 2 uses the EC2 Console's Connect > EC2 Instance Connect and does not require stopping the instance.
+
+PREPARATION - CREATE THE REPLACEMENT KEY
+1. Open https://console.aws.amazon.com/ec2/ and select the Region containing the original instance.
+2. In Instances, select the original t4g.micro instance. Confirm that it is Running and note its Instance ID, Availability Zone, public IP/DNS, root EBS volume ID and root device name from the Storage tab.
+3. Open Network & Security > Key Pairs > Create key pair.
+4. Enter the name new-key. Choose a key type supported by the instance and .pem as the private-key file format. Create the key pair and securely save new-key.pem. AWS only offers the private-key download at creation time.
+5. On your own Linux/macOS terminal (or another machine with OpenSSH), derive the public key:
+
+   chmod 400 new-key.pem
+   ssh-keygen -y -f new-key.pem
+
+   Copy the complete one-line public-key output. Never copy or paste the private .pem contents into the instance.
+
+METHOD 1 - EBS ROOT VOLUME SWAP (THE MAIN OFFLINE RECOVERY METHOD IN YOUR REPORT)
+
+1. STOP THE ORIGINAL INSTANCE
+   a. In EC2 > Instances, select the original instance.
+   b. Choose Instance state > Stop instance. Do not choose Terminate.
+   c. Wait until the instance state is Stopped.
+
+2. DETACH THE ROOT VOLUME
+   a. Open Elastic Block Store > Volumes.
+   b. Select the original instance's root volume (confirm the volume ID from the instance Storage tab).
+   c. Choose Actions > Detach volume and confirm.
+   d. Wait until the volume state is Available.
+
+3. LAUNCH A HELPER INSTANCE
+   a. Launch a small temporary Amazon Linux instance in the SAME Availability Zone as the detached root volume.
+   b. Use a key pair you can access and a security group that permits SSH from your public IP (/32), or use an enabled browser-based connection method.
+   c. Wait until the helper is Running and its status checks pass.
+
+4. ATTACH THE ORIGINAL ROOT VOLUME TO THE HELPER
+   a. In Volumes, select the detached original root volume.
+   b. Choose Actions > Attach volume.
+   c. Select the helper instance. Attach it as a secondary disk (for example, the console device name /dev/sdf). Do not replace the helper's own root volume.
+
+5. CONNECT TO THE HELPER, MOUNT THE OLD ROOT FILESYSTEM AND ADD THE NEW PUBLIC KEY
+   a. Connect to the helper using EC2 Instance Connect or SSH.
+   b. Identify the attached device and partition. Device names vary, so inspect them instead of assuming a fixed name:
+
+      lsblk -f
+
+   c. Create a mount point and mount the root partition identified in lsblk. Example only; replace /dev/xvdf1 with the actual partition shown on your helper:
+
+      sudo mkdir -p /mnt/recovery
+      sudo mount /dev/xvdf1 /mnt/recovery
+
+   d. For Amazon Linux, the normal login user is ec2-user. Confirm the directory exists:
+
+      sudo ls -la /mnt/recovery/home/ec2-user/.ssh
+
+   e. Add the new public key as a single line. Replace PASTE_THE_PUBLIC_KEY_LINE with the complete output from ssh-keygen -y:
+
+      sudo install -d -m 700 /mnt/recovery/home/ec2-user/.ssh
+      echo 'PASTE_THE_PUBLIC_KEY_LINE' | sudo tee -a /mnt/recovery/home/ec2-user/.ssh/authorized_keys
+      sudo chmod 600 /mnt/recovery/home/ec2-user/.ssh/authorized_keys
+
+   f. Preserve existing authorized_keys entries. If the .ssh directory or authorized_keys file did not exist, confirm the original ec2-user numeric UID/GID from the mounted filesystem and set ownership correctly. Do not guess ownership values.
+   g. Flush writes and unmount:
+
+      sudo sync
+      sudo umount /mnt/recovery
+
+6. REATTACH THE VOLUME TO THE ORIGINAL INSTANCE
+   a. In EC2 > Volumes, detach the volume from the helper and wait until it is Available.
+   b. Attach it back to the original instance as its original root device. Your report shows /dev/xvda; use the original root-device mapping shown in the original instance's Storage details if the console presents a different mapping.
+   c. Start the original instance and wait for status checks to pass.
+
+7. VERIFY ACCESS
+   a. Connect using the new key from your own computer:
+
+      ssh -i new-key.pem ec2-user@ORIGINAL_INSTANCE_PUBLIC_IP
+
+   b. Confirm the Instance ID / hostname is the same original instance. Your data and instance identity should remain unchanged.
+   c. Without an Elastic IP, the public IPv4 address may change after stop/start. Use the new public IP shown in the EC2 console.
+   d. Terminate the temporary helper instance after confirming recovery. Do not delete the original root volume.
+
+METHOD 2 - EC2 INSTANCE CONNECT (THE SECOND METHOD IN YOUR REPORT)
+This method does not require stopping the original instance, but it only works when the instance, network and IAM permissions support EC2 Instance Connect.
+
+1. In EC2 > Instances, select the original instance and choose Connect.
+2. Open the EC2 Instance Connect tab and choose Connect. If the browser terminal opens, you have temporary shell access without the lost .pem file.
+3. On your own computer, derive the public key from new-key.pem using the preparation command above.
+4. In the browser terminal, add the public key to the Amazon Linux ec2-user account:
+
+   install -d -m 700 ~/.ssh
+   echo 'PASTE_THE_PUBLIC_KEY_LINE' >> ~/.ssh/authorized_keys
+   chmod 600 ~/.ssh/authorized_keys
+
+5. Exit the browser terminal. From your own computer, test:
+
+   ssh -i new-key.pem ec2-user@ORIGINAL_INSTANCE_PUBLIC_IP
+
+6. Confirm that the login works and that the Instance ID is unchanged. This method does not require the instance to be stopped.
+
+SECURITY CLEANUP AND BEST PRACTICES
+- In EC2 > Security Groups, edit the original instance's inbound SSH rule. Change source from 0.0.0.0/0 to YOUR_CURRENT_PUBLIC_IP/32. Do not leave SSH open to everyone.
+- Keep new-key.pem private and backed up securely. On Linux/macOS, keep permissions at 400.
+- Terminate the temporary helper instance after recovery. Do not terminate the original instance.
+- Take regular EBS snapshots / AMIs and use least-privilege EC2/EBS permissions.
+- If neither Instance Connect nor the offline method is available, use an already-configured Systems Manager route or the AWS-documented recovery method for the specific AMI.
+
+VERIFICATION CHECKLIST
+[ ] The original instance was stopped only for Method 1 and was never terminated.
+[ ] new-key.pem was downloaded once and stored safely.
+[ ] The public key derived from new-key.pem was added to /home/ec2-user/.ssh/authorized_keys.
+[ ] Directory/file permissions are restrictive (700 / 600).
+[ ] The same original instance accepts SSH using new-key.pem.
+[ ] SSH inbound access is restricted to your IP /32.
+[ ] The temporary helper instance is terminated.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/replacing-key-pair.html
+https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-connect-methods.html
+https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/TroubleshootingInstancesConnecting.html

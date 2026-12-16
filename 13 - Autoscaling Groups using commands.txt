@@ -1,0 +1,223 @@
+AUTO SCALING GROUPS USING AWS CLI COMMANDS
+Exam question numbers: 13 and 26
+CLI EQUIVALENT OF YOUR PRACTICAL 6 REPORT: EC2 Auto Scaling Group
+
+OBJECTIVE
+Create the named resources and settings from your Practical 6 report using AWS CLI: paras-asg-sg, launch template paras-asg-lt (Amazon Linux 2023 / t3.micro / ec2-lb-assignment-key), Auto Scaling Group paras-asg across three AZ subnets, Application Load Balancer paras-asg-alb, target group paras-asg-tg, and CPU target tracking at 50% with 60-second warmup.
+
+IMPORTANT
+- Bash + AWS CLI v2 required. Set your account-specific VPC/subnet IDs and your public IP /32.
+- This CLI workflow creates the ALB and target group before attaching them to the ASG. This produces the same final layout as creating them during the ASG Console wizard.
+- The Practical 6 report used the default VPC and subnets in ap-south-1a, ap-south-1b and ap-south-1c. Confirm that the subnet IDs below are public subnets belonging to that default VPC and correspond to those AZs.
+- The report's instance security group permits HTTP 80 from anywhere and SSH 22 from your IP. This is a classroom configuration; do not reuse it as a production security design.
+
+1. SET VARIABLES AND CHECK THE ACCOUNT / SUBNETS
+
+```bash
+set -euo pipefail
+REGION="ap-south-1"
+VPC_ID="vpc-REPLACE_WITH_DEFAULT_VPC_ID"
+SUBNET_A="subnet-REPLACE_DEFAULT_PUBLIC_SUBNET_A"
+SUBNET_B="subnet-REPLACE_DEFAULT_PUBLIC_SUBNET_B"
+SUBNET_C="subnet-REPLACE_DEFAULT_PUBLIC_SUBNET_C"
+MY_IP_CIDR="YOUR_PUBLIC_IP/32"
+KEY_NAME="ec2-lb-assignment-key"
+INSTANCE_TYPE="t3.micro"
+ASG_NAME="paras-asg"
+LT_NAME="paras-asg-lt"
+TG_NAME="paras-asg-tg"
+ALB_NAME="paras-asg-alb"
+
+aws sts get-caller-identity --region "$REGION"
+aws ec2 describe-subnets --region "$REGION" --subnet-ids "$SUBNET_A" "$SUBNET_B" "$SUBNET_C" \
+  --query 'Subnets[].[SubnetId,VpcId,AvailabilityZone,CidrBlock,MapPublicIpOnLaunch]' --output table
+aws ec2 describe-key-pairs --region "$REGION" --key-names "$KEY_NAME" --output table
+```
+
+Confirm the three subnets belong to VPC_ID and are in ap-south-1a, ap-south-1b and ap-south-1c (or the three AZs used in your report). The ALB's two selected subnets must be in different AZs.
+
+2. CREATE paras-asg-sg
+
+```bash
+ASG_SG_ID=$(aws ec2 create-security-group --region "$REGION" \
+  --group-name paras-asg-sg --description "Practical 6 Auto Scaling instance security group" \
+  --vpc-id "$VPC_ID" --query GroupId --output text)
+aws ec2 authorize-security-group-ingress --region "$REGION" \
+  --group-id "$ASG_SG_ID" --protocol tcp --port 80 --cidr 0.0.0.0/0
+aws ec2 authorize-security-group-ingress --region "$REGION" \
+  --group-id "$ASG_SG_ID" --protocol tcp --port 22 --cidr "$MY_IP_CIDR"
+```
+
+This matches the report's inbound rules: public HTTP and SSH restricted to your public IP. The default outbound rule allows package downloads and web traffic.
+
+3. GET AMAZON LINUX 2023 AMI
+
+```bash
+AMI_ID=$(aws ssm get-parameter --region "$REGION" \
+  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
+  --query 'Parameter.Value' --output text)
+echo "AMI_ID=$AMI_ID"
+```
+
+4. CREATE USER DATA FOR APACHE AND THE PRIVATE IP PAGE
+
+```bash
+cat > user-data.sh <<'USERDATA'
+#!/bin/bash
+set -euxo pipefail
+dnf install -y httpd
+systemctl enable --now httpd
+TOKEN=$(curl -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+PRIVATE_IP=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
+cat > /var/www/html/index.html <<EOF
+<h1>Welcome to ASG server</h1>
+<p>Private IP: ${PRIVATE_IP}</p>
+EOF
+USERDATA
+USER_DATA_B64=$(base64 < user-data.sh | tr -d '\r\n')
+```
+
+This reproduces the Practical 6 web page behaviour: each instance installs and starts Apache and displays its own private IP.
+
+5. CREATE LAUNCH TEMPLATE paras-asg-lt (DEFAULT VERSION 1)
+
+```bash
+cat > launch-template-data.json <<EOF
+{
+  "ImageId": "$AMI_ID",
+  "InstanceType": "$INSTANCE_TYPE",
+  "KeyName": "$KEY_NAME",
+  "SecurityGroupIds": ["$ASG_SG_ID"],
+  "UserData": "$USER_DATA_B64"
+}
+EOF
+
+aws ec2 create-launch-template --region "$REGION" \
+  --launch-template-name "$LT_NAME" \
+  --version-description "Practical 6 Amazon Linux 2023 web instance" \
+  --launch-template-data file://launch-template-data.json
+```
+
+6. CREATE paras-asg-tg TARGET GROUP
+
+```bash
+TG_ARN=$(aws elbv2 create-target-group --region "$REGION" \
+  --name "$TG_NAME" --protocol HTTP --port 80 --vpc-id "$VPC_ID" \
+  --target-type instance --health-check-protocol HTTP --health-check-path / \
+  --matcher HttpCode=200-399 \
+  --query 'TargetGroups[0].TargetGroupArn' --output text)
+echo "TG_ARN=$TG_ARN"
+```
+
+7. CREATE paras-asg-alb AND HTTP LISTENER
+The ALB must use public subnets in at least two AZs. For a classroom demonstration this script uses the same paras-asg-sg as its security group, consistent with the single named inbound security group in your report. A separate ALB-only security group is preferable in a production system.
+
+```bash
+ALB_ARN=$(aws elbv2 create-load-balancer --region "$REGION" \
+  --name "$ALB_NAME" --type application --scheme internet-facing \
+  --ip-address-type ipv4 --subnets "$SUBNET_A" "$SUBNET_B" \
+  --security-groups "$ASG_SG_ID" \
+  --query 'LoadBalancers[0].LoadBalancerArn' --output text)
+echo "ALB_ARN=$ALB_ARN"
+
+LISTENER_ARN=$(aws elbv2 create-listener --region "$REGION" \
+  --load-balancer-arn "$ALB_ARN" --protocol HTTP --port 80 \
+  --default-actions "Type=forward,TargetGroupArn=$TG_ARN" \
+  --query 'Listeners[0].ListenerArn' --output text)
+echo "LISTENER_ARN=$LISTENER_ARN"
+```
+
+8. CREATE THE AUTO SCALING GROUP paras-asg ACROSS THREE AZ SUBNETS
+
+```bash
+aws autoscaling create-auto-scaling-group --region "$REGION" \
+  --auto-scaling-group-name "$ASG_NAME" \
+  --launch-template "LaunchTemplateName=$LT_NAME,Version=1" \
+  --min-size 2 --max-size 4 --desired-capacity 2 \
+  --vpc-zone-identifier "$SUBNET_A,$SUBNET_B,$SUBNET_C" \
+  --target-group-arns "$TG_ARN" \
+  --health-check-type ELB --health-check-grace-period 60
+```
+
+The ASG automatically registers launched instances in paras-asg-tg and uses ELB health checks. The 60-second grace period matches the report's 60-second instance warmup target-tracking setting; health-check grace period and target-tracking warmup are separate controls.
+
+9. ADD TARGET-TRACKING SCALING POLICY (AVERAGE CPU 50%, WARMUP 60 SECONDS)
+
+```bash
+aws autoscaling put-scaling-policy --region "$REGION" \
+  --auto-scaling-group-name "$ASG_NAME" \
+  --policy-name paras-asg-cpu-50 \
+  --policy-type TargetTrackingScaling \
+  --estimated-instance-warmup 60 \
+  --target-tracking-configuration \
+  '{"PredefinedMetricSpecification":{"PredefinedMetricType":"ASGAverageCPUUtilization"},"TargetValue":50.0}'
+```
+
+10. VERIFY INITIAL CAPACITY, INSTANCES, ALB AND TARGET HEALTH
+
+```bash
+aws autoscaling describe-auto-scaling-groups --region "$REGION" \
+  --auto-scaling-group-names "$ASG_NAME" --output table
+aws autoscaling describe-policies --region "$REGION" \
+  --auto-scaling-group-name "$ASG_NAME" --output table
+aws ec2 describe-instances --region "$REGION" \
+  --filters "Name=tag:aws:autoscaling:groupName,Values=$ASG_NAME" --output table
+aws elbv2 describe-target-health --region "$REGION" --target-group-arn "$TG_ARN" --output table
+ALB_DNS=$(aws elbv2 describe-load-balancers --region "$REGION" \
+  --load-balancer-arns "$ALB_ARN" --query 'LoadBalancers[0].DNSName' --output text)
+echo "Open http://$ALB_DNS in a browser"
+```
+
+Wait until the ASG has two InService instances and both target statuses are Healthy. Refresh the ALB DNS page; the private IP in the page should vary as requests reach the different instances.
+
+11. DEMONSTRATE SCALE-OUT
+Connect to an ASG instance using SSH or EC2 Instance Connect and generate CPU load as in your report. If stress-ng is installed, example:
+
+```bash
+stress-ng --cpu 2 --cpu-load 100 --timeout 10m
+```
+
+Check CloudWatch > Alarms and the ASG Activity history. Your report observed AlarmHigh entering In alarm when CPUUtilization exceeded 50 for three datapoints. Wait for the target-tracking policy to increase desired capacity to 4. Verify four EC2 instances are Running and four targets are Healthy. This takes several minutes and depends on metric evaluation / warmup.
+
+12. SCALE BACK TO TWO INSTANCES AS IN YOUR REPORT
+Your report notes that target tracking can wait roughly 15 minutes of low CPU before scale-in. It returned to the original capacity manually to save time:
+
+```bash
+aws autoscaling update-auto-scaling-group --region "$REGION" \
+  --auto-scaling-group-name "$ASG_NAME" --desired-capacity 2
+```
+
+Check ASG Activity and target health. Two extra instances should terminate; their targets may show Draining before removal. The group should return to two healthy instances.
+
+13. CLEANUP
+Run only after collecting evidence. Delete the ASG and its instances, then delete the ALB and target group, the launch template, and finally the security group.
+
+```bash
+aws autoscaling delete-auto-scaling-group --region "$REGION" \
+  --auto-scaling-group-name "$ASG_NAME" --force-delete
+# Confirm the ASG has disappeared before deleting resources it referenced.
+for attempt in $(seq 1 60); do
+  GROUP_COUNT=$(aws autoscaling describe-auto-scaling-groups --region "$REGION" \
+    --auto-scaling-group-names "$ASG_NAME" --query 'length(AutoScalingGroups)' --output text)
+  if [ "$GROUP_COUNT" = "0" ]; then break; fi
+  sleep 10
+done
+if [ "${GROUP_COUNT:-1}" != "0" ]; then
+  echo "ASG is still present; stop cleanup and inspect its activity." >&2
+  exit 1
+fi
+aws elbv2 delete-load-balancer --region "$REGION" --load-balancer-arn "$ALB_ARN"
+aws elbv2 wait load-balancers-deleted --region "$REGION" --load-balancer-arns "$ALB_ARN"
+aws elbv2 delete-target-group --region "$REGION" --target-group-arn "$TG_ARN"
+aws ec2 delete-launch-template --region "$REGION" --launch-template-name "$LT_NAME"
+aws ec2 delete-security-group --region "$REGION" --group-id "$ASG_SG_ID"
+```
+
+COST NOTE
+EC2 instances and an internet-facing ALB incur charges. Delete lab resources after use. The cleanup commands assume the ASG, ALB, target group, launch template and security group were created only for this practical.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/autoscaling/ec2/userguide/create-launch-template.html
+https://docs.aws.amazon.com/autoscaling/ec2/userguide/create-asg-launch-template.html
+https://docs.aws.amazon.com/autoscaling/ec2/userguide/policy_creating.html
+https://docs.aws.amazon.com/cli/latest/reference/autoscaling/index.html

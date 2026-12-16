@@ -1,0 +1,150 @@
+IAM OPERATIONS USING AWS CLI COMMANDS
+Exam question numbers: 7 and 20
+
+OBJECTIVE
+Create a user, group, customer-managed policy and EC2 service role; attach permissions; inspect IAM resources; and remove the lab resources safely.
+
+REQUIREMENTS
+AWS CLI v2, valid credentials, and an identity allowed to administer the lab IAM resources. IAM is global, so no Region parameter is required for IAM commands. Use a lab account, not a production identity.
+
+PRE-FLIGHT
+```bash
+aws sts get-caller-identity
+aws iam get-account-summary
+```
+
+1. SET VARIABLES AND CREATE THE LAB POLICY FILE
+Replace the bucket name with a bucket that exists in your account. The user/group/role names must be unique in the account.
+
+```bash
+set -euo pipefail
+IAM_USER="CCF-Lab-User"
+IAM_GROUP="CCF-Lab-Readers"
+IAM_POLICY_NAME="CCF-Lab-S3ReadOnly"
+IAM_ROLE="CCF-Lab-EC2-S3-Role"
+BUCKET="ccf-replace-with-your-unique-bucket"
+
+cat > s3-read-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::$BUCKET"},
+    {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::$BUCKET/*"}
+  ]
+}
+EOF
+```
+
+2. CREATE A CUSTOMER-MANAGED POLICY
+
+```bash
+POLICY_ARN=$(aws iam create-policy --policy-name "$IAM_POLICY_NAME" \
+  --policy-document file://s3-read-policy.json \
+  --description "Read-only access to one CCF lab bucket" \
+  --query 'Policy.Arn' --output text)
+echo "$POLICY_ARN"
+```
+
+3. CREATE A GROUP AND USER, ADD THE USER TO THE GROUP, ATTACH THE POLICY
+
+```bash
+aws iam create-group --group-name "$IAM_GROUP"
+aws iam create-user --user-name "$IAM_USER"
+aws iam add-user-to-group --user-name "$IAM_USER" --group-name "$IAM_GROUP"
+aws iam attach-group-policy --group-name "$IAM_GROUP" --policy-arn "$POLICY_ARN"
+```
+
+If a human needs console access, use the IAM console / organization's approved identity workflow to configure a password and MFA. Do not create an access key for someone who only needs console access. For human users, AWS recommends federation / IAM Identity Center where possible.
+
+4. CREATE AN EC2 TRUST POLICY AND ROLE
+The trust policy says that the EC2 service is allowed to assume the role. The permissions policy is separate.
+
+```bash
+cat > ec2-trust-policy.json <<'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"Service": "ec2.amazonaws.com"},
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+aws iam create-role --role-name "$IAM_ROLE" \
+  --assume-role-policy-document file://ec2-trust-policy.json \
+  --description "CCF lab EC2 role for read-only access to one bucket"
+aws iam put-role-policy --role-name "$IAM_ROLE" \
+  --policy-name CCF-Lab-S3ReadOnly-Inline \
+  --policy-document file://s3-read-policy.json
+```
+
+5. CREATE AN INSTANCE PROFILE AND ADD THE ROLE
+EC2 uses an instance profile to pass an IAM role to an instance.
+
+```bash
+aws iam create-instance-profile --instance-profile-name "$IAM_ROLE"
+aws iam add-role-to-instance-profile --instance-profile-name "$IAM_ROLE" --role-name "$IAM_ROLE"
+```
+
+It can take a short time for IAM changes to propagate. Select this instance profile when launching an EC2 instance or attach it to an existing instance through EC2 > Instances > Actions > Security > Modify IAM role.
+
+6. INSPECT IAM RESOURCES
+
+```bash
+aws iam list-users --output table
+aws iam list-groups --output table
+aws iam get-group --group-name "$IAM_GROUP"
+aws iam list-attached-group-policies --group-name "$IAM_GROUP" --output table
+aws iam list-roles --output table
+aws iam get-role --role-name "$IAM_ROLE"
+aws iam list-role-policies --role-name "$IAM_ROLE"
+aws iam get-policy --policy-arn "$POLICY_ARN"
+aws iam list-policy-versions --policy-arn "$POLICY_ARN"
+```
+
+7. UPDATE A CUSTOMER-MANAGED POLICY (OPTIONAL)
+Edit s3-read-policy.json, then publish a new default version. IAM customer-managed policies have a limit of five versions; delete older non-default versions when necessary.
+
+```bash
+aws iam create-policy-version --policy-arn "$POLICY_ARN" \
+  --policy-document file://s3-read-policy.json --set-as-default
+aws iam list-policy-versions --policy-arn "$POLICY_ARN"
+```
+
+8. OPTIONAL ACCESS KEY CREATION - ONLY IF THE TASK EXPLICITLY REQUIRES IT
+This returns a secret access key only once. Do not execute it for a console-only user, do not paste the result into a report, and do not save it in this folder. Prefer temporary role credentials.
+
+```bash
+# aws iam create-access-key --user-name "$IAM_USER"
+```
+
+9. CLEANUP - RUN ONLY AFTER YOU HAVE FINISHED THE PRACTICAL
+Detach policy, remove user from group, delete group/user, remove role policy, remove the role from the instance profile, then delete the profile, role and customer policy.
+
+```bash
+aws iam detach-group-policy --group-name "$IAM_GROUP" --policy-arn "$POLICY_ARN"
+aws iam remove-user-from-group --user-name "$IAM_USER" --group-name "$IAM_GROUP"
+aws iam delete-group --group-name "$IAM_GROUP"
+aws iam delete-user --user-name "$IAM_USER"
+aws iam delete-role-policy --role-name "$IAM_ROLE" --policy-name CCF-Lab-S3ReadOnly-Inline
+aws iam remove-role-from-instance-profile --instance-profile-name "$IAM_ROLE" --role-name "$IAM_ROLE"
+aws iam delete-instance-profile --instance-profile-name "$IAM_ROLE"
+aws iam delete-role --role-name "$IAM_ROLE"
+aws iam delete-policy --policy-arn "$POLICY_ARN"
+```
+
+TROUBLESHOOTING
+- EntityAlreadyExists: choose new unique names or inspect the existing resource; do not blindly delete an existing IAM entity.
+- NoSuchEntity: check spelling/case and whether the resource was already deleted.
+- AccessDenied: the calling principal lacks an IAM permission or is restricted by an Organizations SCP / permissions boundary.
+- DeleteConflict: detach policies or remove the role from its instance profile first.
+- If an EC2 instance is still using the role, change its IAM role before deleting the instance profile/role.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/IAM/latest/UserGuide/id_users_create.html
+https://docs.aws.amazon.com/IAM/latest/UserGuide/id_groups_create.html
+https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-service.html
+https://docs.aws.amazon.com/cli/latest/reference/iam/index.html

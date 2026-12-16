@@ -1,0 +1,196 @@
+S3 MULTIPART UPLOAD USING AWS CLI - MATCHED TO YOUR PRACTICAL 4 REPORT
+Exam question numbers: 8 and 21
+
+AIM
+Create an S3 bucket in Mumbai (ap-south-1), create a 20 MiB test file, split it into four 5 MiB parts, upload each part using the S3 Multipart Upload API, retain each ETag, complete and verify the final object, then demonstrate an incomplete upload and abort it.
+
+REFERENCE CONFIGURATION FROM YOUR REPORT
+- Region: ap-south-1 (Mumbai).
+- AWS CLI profile: CCF.
+- Example bucket name: ccf-multipart-paras-2026-unique-001.
+- Final object key: multipart-test.bin.
+- Original file: 20 MiB.
+- Part files: part-aa, part-ab, part-ac and part-ad (5 MiB each).
+- Expected final ContentLength: 20,971,520 bytes.
+- Completion manifest: complete.json.
+- Incomplete demonstration object: interrupted-upload.bin.
+
+IMPORTANT
+Bucket names are globally unique. Use the report's bucket name if it is still owned by your AWS account and available in ap-south-1. If it is unavailable, choose a different globally unique lowercase bucket name and use that same value throughout. The commands require AWS CLI v2 and jq. The explicit part-by-part operations are S3 API calls, not the S3 Console's automatic large-file uploader.
+
+1. SELECT THE CCF PROFILE AND SET VARIABLES
+
+```bash
+set -euo pipefail
+export AWS_PROFILE="CCF"
+REGION="ap-south-1"
+BUCKET="ccf-multipart-paras-2026-unique-001"
+KEY="multipart-test.bin"
+
+aws --version
+aws sts get-caller-identity --profile "$AWS_PROFILE"
+```
+
+If your AWS CLI profile has a different name, replace CCF. Do not put access keys or secrets in this file.
+
+2. CREATE AND VERIFY THE S3 BUCKET
+
+```bash
+aws s3api create-bucket \
+  --bucket "$BUCKET" \
+  --region "$REGION" \
+  --create-bucket-configuration LocationConstraint="$REGION" \
+  --profile "$AWS_PROFILE"
+
+aws s3api head-bucket --bucket "$BUCKET" --profile "$AWS_PROFILE"
+```
+
+If the bucket already exists and is owned by your account, skip the create-bucket command and run head-bucket. If it is owned by another account, choose another bucket name. Keep Block Public Access enabled; this practical does not require a public bucket.
+
+3. CREATE A 20 MiB FILE AND SPLIT IT INTO FOUR 5 MiB PARTS
+The original report used /dev/zero and the split command. Run from an empty working directory so existing part-* files are not overwritten accidentally.
+
+```bash
+KEY_FILE="$KEY"
+dd if=/dev/zero of="$KEY_FILE" bs=1MiB count=20 status=progress
+split -b 5MiB "$KEY_FILE" part-
+ls -lh "$KEY_FILE" part-*
+```
+
+Expected local files: multipart-test.bin, part-aa, part-ab, part-ac and part-ad. Each part should be 5 MiB. Confirm the original object is 20 MiB before uploading.
+
+4. INITIATE MULTIPART UPLOAD AND SAVE THE UPLOAD ID
+
+```bash
+UPLOAD_ID=$(aws s3api create-multipart-upload \
+  --bucket "$BUCKET" --key "$KEY" --region "$REGION" \
+  --profile "$AWS_PROFILE" --query UploadId --output text)
+echo "UPLOAD_ID=$UPLOAD_ID"
+```
+
+Keep the Upload ID. It is required for every UploadPart, ListParts, CompleteMultipartUpload and AbortMultipartUpload call.
+
+5. UPLOAD THE FOUR PARTS AND SAVE THE ETAGS
+
+```bash
+aws s3api upload-part --bucket "$BUCKET" --key "$KEY" \
+  --upload-id "$UPLOAD_ID" --part-number 1 --body part-aa \
+  --region "$REGION" --profile "$AWS_PROFILE" --output json > part1.json
+
+aws s3api upload-part --bucket "$BUCKET" --key "$KEY" \
+  --upload-id "$UPLOAD_ID" --part-number 2 --body part-ab \
+  --region "$REGION" --profile "$AWS_PROFILE" --output json > part2.json
+
+aws s3api upload-part --bucket "$BUCKET" --key "$KEY" \
+  --upload-id "$UPLOAD_ID" --part-number 3 --body part-ac \
+  --region "$REGION" --profile "$AWS_PROFILE" --output json > part3.json
+
+aws s3api upload-part --bucket "$BUCKET" --key "$KEY" \
+  --upload-id "$UPLOAD_ID" --part-number 4 --body part-ad \
+  --region "$REGION" --profile "$AWS_PROFILE" --output json > part4.json
+
+cat part1.json part2.json part3.json part4.json
+```
+
+Each response contains an ETag. Keep all four JSON response files. Do not guess or manually type the ETags into the completion file.
+
+6. VERIFY THE UPLOADED PARTS WITH LIST-PARTS
+
+```bash
+aws s3api list-parts --bucket "$BUCKET" --key "$KEY" \
+  --upload-id "$UPLOAD_ID" --region "$REGION" --profile "$AWS_PROFILE"
+```
+
+Confirm that PartNumber 1, 2, 3 and 4 are present and each part is 5 MiB (5,242,880 bytes).
+
+7. CREATE THE COMPLETION MANIFEST FROM THE SAVED ETAGS
+
+```bash
+jq -n \
+  --slurpfile p1 part1.json \
+  --slurpfile p2 part2.json \
+  --slurpfile p3 part3.json \
+  --slurpfile p4 part4.json \
+  '{"Parts":[
+    {"ETag":$p1[0].ETag,"PartNumber":1},
+    {"ETag":$p2[0].ETag,"PartNumber":2},
+    {"ETag":$p3[0].ETag,"PartNumber":3},
+    {"ETag":$p4[0].ETag,"PartNumber":4}
+  ]}' > complete.json
+
+cat complete.json
+```
+
+The part numbers must be in ascending order and each ETag must match its uploaded part.
+
+8. COMPLETE THE MULTIPART UPLOAD
+
+```bash
+aws s3api complete-multipart-upload \
+  --bucket "$BUCKET" --key "$KEY" --upload-id "$UPLOAD_ID" \
+  --multipart-upload file://complete.json \
+  --region "$REGION" --profile "$AWS_PROFILE"
+```
+
+Amazon S3 assembles the four parts in part-number order and creates multipart-test.bin.
+
+9. VERIFY THE FINAL OBJECT
+
+```bash
+aws s3api head-object --bucket "$BUCKET" --key "$KEY" \
+  --region "$REGION" --profile "$AWS_PROFILE"
+aws s3 ls "s3://$BUCKET/$KEY" --region "$REGION" --profile "$AWS_PROFILE"
+```
+
+Expected ContentLength: 20971520 bytes (20 MiB). The report also shows server-side encryption as AES256 in the object metadata; your bucket's default encryption settings determine the encryption result.
+
+10. DEMONSTRATE AN INTERRUPTED MULTIPART UPLOAD
+Start a second upload and upload only its first part. Do not complete it.
+
+```bash
+INT_KEY="interrupted-upload.bin"
+INT_UPLOAD_ID=$(aws s3api create-multipart-upload \
+  --bucket "$BUCKET" --key "$INT_KEY" --region "$REGION" \
+  --profile "$AWS_PROFILE" --query UploadId --output text)
+echo "INT_UPLOAD_ID=$INT_UPLOAD_ID"
+
+aws s3api upload-part --bucket "$BUCKET" --key "$INT_KEY" \
+  --upload-id "$INT_UPLOAD_ID" --part-number 1 --body part-aa \
+  --region "$REGION" --profile "$AWS_PROFILE"
+
+aws s3api list-multipart-uploads --bucket "$BUCKET" \
+  --region "$REGION" --profile "$AWS_PROFILE"
+```
+
+Confirm that interrupted-upload.bin appears in the multipart uploads list.
+
+11. ABORT THE INCOMPLETE UPLOAD AND VERIFY ITS REMOVAL
+
+```bash
+aws s3api abort-multipart-upload --bucket "$BUCKET" --key "$INT_KEY" \
+  --upload-id "$INT_UPLOAD_ID" --region "$REGION" --profile "$AWS_PROFILE"
+
+aws s3api list-multipart-uploads --bucket "$BUCKET" \
+  --region "$REGION" --profile "$AWS_PROFILE"
+```
+
+The interrupted upload should no longer appear. If it still appears, check that you used the correct bucket, object key and Upload ID.
+
+CLEANUP
+After taking screenshots/evidence, remove the completed object and delete the bucket only if it is dedicated to this practical and contains no other data:
+
+```bash
+aws s3 rm "s3://$BUCKET/$KEY" --region "$REGION" --profile "$AWS_PROFILE"
+aws s3api delete-bucket --bucket "$BUCKET" --region "$REGION" --profile "$AWS_PROFILE"
+```
+
+The incomplete upload should already have been aborted. If the bucket has any other objects or uploads, inspect them before deleting it.
+
+RESULT TO WRITE IN THE PRACTICAL
+A 20 MiB file was split into four 5 MiB parts. A multipart upload was initiated, each part was uploaded with a unique part number, and the ETags were saved. ListParts verified all four parts. The completion manifest was generated from the ETags and sent to CompleteMultipartUpload. The final object was verified at 20,971,520 bytes. A second incomplete upload was listed and then aborted successfully.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html
+https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html
+https://docs.aws.amazon.com/cli/latest/reference/s3api/create-multipart-upload.html
+https://docs.aws.amazon.com/cli/latest/reference/s3api/upload-part.html

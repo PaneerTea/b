@@ -1,0 +1,147 @@
+VPC COMPONENTS USING THE AWS MANAGEMENT CONSOLE
+Exam question numbers: 4 and 17
+MATCHED TO YOUR PRACTICAL 3 REPORT: Internet Connectivity to Private EC2 Instance
+
+OBJECTIVE
+Create a VPC with one public subnet and one private subnet. Attach an Internet Gateway, configure public and private route tables, place a NAT Gateway with an Elastic IP in the public subnet, launch a private EC2 instance without a public IP, and use a public EC2 bastion host to connect to it.
+
+REFERENCE CONFIGURATION FROM YOUR REPORT
+Region: Asia Pacific (Mumbai), ap-south-1
+VPC name: VPC221B                 CIDR: 10.221.0.0/16
+Public subnet: PUBLIC-SUBNET221B  CIDR: 10.221.1.0/24
+Private subnet: PRIVATE-SUBNET221B CIDR: 10.221.2.0/24
+NAT Gateway name: NAT221B         placed in the public subnet, with an Elastic IP
+Public EC2/bastion name: EC2-PUBLIC221B
+Private EC2 name: EC2-PRIVATE221B
+Observed private IPs in your report: bastion 10.221.1.79; private EC2 10.221.2.61
+Observed NAT Elastic IP in your report: 3.111.80.121
+The IPs above are your report's observed values. AWS may allocate different IPs in a new run. You can request the same private IPs only if they are available in the subnet; a newly allocated Elastic IP will normally be different.
+
+STEP 1 - CREATE THE VPC
+1. Sign in to AWS and set the Region to Asia Pacific (Mumbai) ap-south-1.
+2. Open https://console.aws.amazon.com/vpc/.
+3. Choose Your VPCs > Create VPC.
+4. Select VPC only.
+5. Name tag: VPC221B.
+6. IPv4 CIDR: 10.221.0.0/16. Keep IPv6 disabled for this IPv4 practical and tenancy set to Default.
+7. Choose Create VPC.
+8. Select VPC221B > Actions > Edit VPC settings. Enable DNS resolution and DNS hostnames.
+
+STEP 2 - CREATE THE PUBLIC AND PRIVATE SUBNETS
+1. In the VPC console choose Subnets > Create subnet.
+2. Select VPC221B.
+3. Create the public subnet:
+   - Name: PUBLIC-SUBNET221B
+   - Availability Zone: choose an available AZ in ap-south-1 (for example ap-south-1a).
+   - IPv4 CIDR: 10.221.1.0/24.
+4. Create the private subnet in the same AZ for this single-NAT-Gateway lab:
+   - Name: PRIVATE-SUBNET221B
+   - Availability Zone: same AZ as the public subnet.
+   - IPv4 CIDR: 10.221.2.0/24.
+5. Select PUBLIC-SUBNET221B > Actions > Edit subnet settings. Enable auto-assign public IPv4 address.
+6. Keep auto-assign public IPv4 disabled on PRIVATE-SUBNET221B.
+
+STEP 3 - CREATE AND ATTACH THE INTERNET GATEWAY
+1. Choose Internet gateways > Create internet gateway. Name it IGW221B.
+2. Create it, select it, and choose Actions > Attach to a VPC.
+3. Select VPC221B and attach the gateway.
+
+STEP 4 - CREATE THE PUBLIC ROUTE TABLE
+1. Choose Route tables > Create route table.
+2. Name: PUBLIC-RT221B. VPC: VPC221B. Create it.
+3. Select PUBLIC-RT221B > Routes > Edit routes > Add route.
+4. Destination: 0.0.0.0/0. Target: Internet Gateway > IGW221B. Save changes.
+5. Open Subnet associations > Edit subnet associations.
+6. Associate PUBLIC-SUBNET221B with PUBLIC-RT221B. Save.
+
+STEP 5 - CREATE THE NAT GATEWAY AND ELASTIC IP
+1. Choose NAT gateways > Create NAT gateway.
+2. Name: NAT221B.
+3. Subnet: PUBLIC-SUBNET221B.
+4. Connectivity type: Public.
+5. Under Elastic IP allocation, choose Allocate Elastic IP.
+6. Choose Create NAT gateway and wait until its state is Available.
+
+STEP 6 - CREATE THE PRIVATE ROUTE TABLE AND ROUTE TO NAT
+1. Choose Route tables > Create route table.
+2. Name: PRIVATE-RT221B. VPC: VPC221B. Create it.
+3. Open Subnet associations > Edit subnet associations. Associate PRIVATE-SUBNET221B.
+4. Open Routes > Edit routes > Add route.
+5. Destination: 0.0.0.0/0. Target: NAT Gateway > NAT221B. Save changes.
+6. Confirm the private route table has the local route and the default route through NAT221B. Do not point the private subnet directly to the Internet Gateway.
+
+STEP 7 - CREATE SECURITY GROUPS
+A. Bastion security group:
+1. Choose Security groups > Create security group.
+2. Name it BASTION-SG221B. VPC: VPC221B.
+3. Add inbound SSH, TCP 22, source YOUR_CURRENT_PUBLIC_IP/32.
+4. Keep the default outbound rule so the bastion can connect to the private instance.
+5. Create the group.
+
+B. Private-instance security group:
+1. Create another security group named PRIVATE-SG221B in VPC221B.
+2. Add inbound SSH, TCP 22, and set Source to the BASTION-SG221B security group (select the security-group reference, not 0.0.0.0/0).
+3. Keep the default outbound rule so the private EC2 can reach the NAT Gateway.
+4. Create the group.
+
+STEP 8 - LAUNCH THE PRIVATE EC2 INSTANCE
+1. Open EC2 > Instances > Launch instances.
+2. Give it the Name tag EC2-PRIVATE221B.
+3. Select the Linux AMI and an instance type permitted for the lab. Select an existing key pair that you can use.
+4. Under Network settings choose VPC221B and PRIVATE-SUBNET221B.
+5. Set Auto-assign public IP to Disable.
+6. Select PRIVATE-SG221B as the security group.
+7. Under Advanced network configuration, you may set private IP 10.221.2.61 to match your report, but only if the address is available. Otherwise allow AWS to assign an address and record it.
+8. Launch the instance. Confirm it has a private IPv4 address and no public IPv4 address.
+
+STEP 9 - LAUNCH THE PUBLIC EC2 BASTION HOST
+1. Launch another Linux EC2 instance named EC2-PUBLIC221B.
+2. Select VPC221B and PUBLIC-SUBNET221B.
+3. Enable auto-assign public IP (or allocate an Elastic IP if a stable public address is required).
+4. Select BASTION-SG221B and the key pair you can access.
+5. Optionally set its private IP to 10.221.1.79 if available, as recorded in your report.
+6. Launch and wait until the instance is Running and status checks pass.
+
+STEP 10 - SSH TO THE PRIVATE INSTANCE THROUGH THE BASTION
+1. From your computer, use SSH agent forwarding so the private key remains on your computer. Example for Amazon Linux:
+
+   ssh-add ./YOUR_KEY.pem
+   ssh -A -i YOUR_KEY.pem ec2-user@BASTION_PUBLIC_IP
+
+2. From the bastion terminal, connect to the private EC2 using its private IP:
+
+   ssh ec2-user@10.221.2.61
+
+   Replace the IP with the private instance's actual address if AWS assigned a different one. Use the AMI's correct default login user if it is not Amazon Linux.
+3. Confirm the shell is on EC2-PRIVATE221B, not the bastion.
+
+STEP 11 - VERIFY PRIVATE-SUBNET INTERNET ACCESS
+From the private EC2 terminal, run:
+
+   curl -s https://checkip.amazonaws.com
+   curl -I https://aws.amazon.com
+
+The first command should show the NAT Gateway's Elastic IP. Your report recorded 3.111.80.121; a new NAT Gateway will have its own allocated Elastic IP. The second command should return an HTTP response if outbound connectivity is working.
+
+TRAFFIC FLOW TO EXPLAIN IN THE PRACTICAL
+Private EC2 Instance -> PRIVATE-RT221B (0.0.0.0/0) -> NAT221B -> PUBLIC-RT221B -> IGW221B -> Internet.
+The private EC2 has no public IP. Its outbound internet traffic is translated to the NAT Gateway's Elastic IP.
+
+VERIFICATION CHECKLIST
+[ ] VPC221B has CIDR 10.221.0.0/16.
+[ ] PUBLIC-SUBNET221B is 10.221.1.0/24; PRIVATE-SUBNET221B is 10.221.2.0/24.
+[ ] IGW221B is attached; public route table sends 0.0.0.0/0 to the IGW.
+[ ] NAT221B is Available and has an Elastic IP.
+[ ] Private route table sends 0.0.0.0/0 to NAT221B.
+[ ] EC2-PRIVATE221B has no public IPv4 address.
+[ ] EC2-PUBLIC221B has a public IP and acts as the bastion.
+[ ] Private SG allows SSH only from the bastion SG.
+[ ] Private EC2 can reach the internet, and the observed egress IP is the NAT Elastic IP.
+
+COST / CLEANUP
+NAT Gateways are billed while provisioned and also incur data-processing charges. EC2 instances, EBS volumes and Elastic IPs may also incur charges. For cleanup, terminate both lab instances first; delete NAT221B and wait for deletion; release its Elastic IP; remove custom route-table associations and delete the route tables; delete security groups; delete subnets; detach and delete IGW221B; then delete VPC221B. Do not delete a resource shared with another lab.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/vpc/latest/userguide/create-vpc.html
+https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html
+https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-connect-methods.html

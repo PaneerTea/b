@@ -1,0 +1,136 @@
+AMAZON S3 OPERATIONS - CONSOLE AND AWS CLI
+Exam question numbers: 11 and 24
+
+OBJECTIVE
+Create a private S3 bucket, configure security/versioning/encryption, upload, list, download, copy, move, sync, share with a pre-signed URL and delete objects.
+
+PART A - AWS MANAGEMENT CONSOLE
+
+1. CREATE A BUCKET
+   a. Open https://console.aws.amazon.com/s3/ and select the target Region.
+   b. Choose General purpose buckets > Create bucket.
+   c. Enter a globally unique lowercase bucket name (for example, ccf-paras-lab-unique-2026-xxxx; replace it with your own unique value).
+   d. Keep Block all public access enabled. A normal lab bucket should remain private.
+   e. Keep default encryption enabled (SSE-S3 is suitable for a basic lab). Enable Bucket Versioning if the assignment requires version history.
+   f. Create the bucket.
+
+2. UPLOAD OBJECTS
+   a. Open the bucket > Objects > Upload > Add files or Add folder.
+   b. Select local files and choose Upload.
+   c. To organize objects, choose Create folder. S3 folders are key prefixes; they are not separate filesystem directories.
+
+3. LIST, DOWNLOAD AND COPY
+   a. Select an object and choose Download.
+   b. Use the object list to inspect its key, size, last modified time and storage class.
+   c. To copy an object, select it and use Actions > Copy, choose a destination bucket/prefix and complete the copy.
+
+4. CHANGE STORAGE CLASS / METADATA
+   Select the object, choose Actions / Edit storage class or object properties (exact UI labels may vary), choose a suitable storage class and save. Some changes create a new object version when versioning is enabled.
+
+5. CREATE A PRE-SIGNED URL
+   a. Open the bucket and select the object.
+   b. Choose Object actions > Share with a presigned URL.
+   c. Select a short expiry and choose Create presigned URL.
+   d. Copy the generated URL. Anyone possessing it can use the granted access until it expires, so share it privately. The console supports a maximum expiry of 12 hours.
+
+6. VERSIONING
+   Open the bucket > Properties > Bucket Versioning. Enable it if needed. Upload a file with the same key twice, then open Show versions to inspect the different versions. A normal delete in a versioned bucket can add a delete marker rather than permanently remove every version.
+
+7. DELETE OBJECTS / EMPTY BUCKET
+   Select the object and choose Delete. For a versioned bucket, show versions and delete the required versions and delete markers if permanent deletion is required. Before deleting the bucket, empty all objects and versions, then delete the bucket.
+
+PART B - AWS CLI COMMANDS
+
+PRE-FLIGHT
+Use AWS CLI v2 with credentials for the correct account. Bucket names are globally unique and lowercase. Replace the variables before running the commands.
+
+```bash
+set -euo pipefail
+REGION="ap-south-1"
+BUCKET="ccf-replace-with-a-globally-unique-name"
+LOCAL_FILE="./sample.txt"
+KEY="docs/sample.txt"
+
+aws sts get-caller-identity
+aws --version
+```
+
+1. CREATE A BUCKET (REGION-SPECIFIC SYNTAX)
+
+```bash
+if [ "$REGION" = "us-east-1" ]; then
+  aws s3api create-bucket --bucket "$BUCKET" --region "$REGION"
+else
+  aws s3api create-bucket --bucket "$BUCKET" --region "$REGION" \
+    --create-bucket-configuration "LocationConstraint=$REGION"
+fi
+```
+
+2. KEEP THE BUCKET PRIVATE, ENABLE ENCRYPTION AND VERSIONING
+
+```bash
+aws s3api put-public-access-block --bucket "$BUCKET" --region "$REGION" \
+  --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+
+aws s3api put-bucket-encryption --bucket "$BUCKET" --region "$REGION" \
+  --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+
+aws s3api put-bucket-versioning --bucket "$BUCKET" --region "$REGION" \
+  --versioning-configuration Status=Enabled
+```
+
+3. UPLOAD, LIST AND DOWNLOAD
+
+```bash
+aws s3 cp "$LOCAL_FILE" "s3://$BUCKET/$KEY" --region "$REGION"
+aws s3 ls "s3://$BUCKET/" --recursive --region "$REGION"
+aws s3 cp "s3://$BUCKET/$KEY" ./downloaded-sample.txt --region "$REGION"
+```
+
+4. COPY, MOVE AND SYNC
+
+```bash
+aws s3 cp "s3://$BUCKET/$KEY" "s3://$BUCKET/backup/sample-copy.txt" --region "$REGION"
+aws s3 mv "s3://$BUCKET/$KEY" "s3://$BUCKET/archive/sample.txt" --region "$REGION"
+aws s3 sync ./local-folder "s3://$BUCKET/sync-folder/" --region "$REGION"
+```
+
+5. GENERATE A PRE-SIGNED DOWNLOAD URL
+
+```bash
+aws s3 presign "s3://$BUCKET/archive/sample.txt" --region "$REGION" --expires-in 900
+```
+
+The URL is a bearer link. Anyone who has it can download the object until it expires. AWS CLI presigned URL expiry can be up to seven days when using credentials that remain valid for that period; temporary credentials can expire sooner.
+
+6. INSPECT BUCKET CONFIGURATION AND VERSIONS
+
+```bash
+aws s3api get-bucket-versioning --bucket "$BUCKET" --region "$REGION"
+aws s3api get-bucket-encryption --bucket "$BUCKET" --region "$REGION"
+aws s3api get-public-access-block --bucket "$BUCKET" --region "$REGION"
+aws s3api list-object-versions --bucket "$BUCKET" --region "$REGION"
+```
+
+7. DELETE A NON-VERSIONED TEST OBJECT
+
+```bash
+aws s3 rm "s3://$BUCKET/archive/sample.txt" --region "$REGION"
+```
+
+A versioned bucket needs special cleanup: ordinary delete can create a delete marker, and old object versions continue to exist and incur storage charges. To empty a versioned bucket, list and delete every object version and every delete marker, then delete the bucket. Do not run `aws s3 rb --force` expecting it to remove all historical versions.
+
+VERIFICATION
+- `aws s3 ls` shows the bucket / object.
+- `head-object` can confirm object metadata: `aws s3api head-object --bucket "$BUCKET" --key "archive/sample.txt" --region "$REGION"`.
+- The object downloads and opens correctly.
+- Public access block, encryption and versioning return the expected values.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/AmazonS3/latest/userguide/creating-bucket.html
+https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html
+https://docs.aws.amazon.com/AmazonS3/latest/userguide/ShareObjectPreSignedURL.html
+https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
+https://docs.aws.amazon.com/cli/latest/reference/s3/index.html

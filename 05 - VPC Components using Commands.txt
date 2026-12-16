@@ -1,0 +1,227 @@
+VPC COMPONENTS USING AWS CLI COMMANDS
+Exam question numbers: 5 and 18
+CLI EQUIVALENT OF YOUR PRACTICAL 3 REPORT: Internet Connectivity to Private EC2 Instance
+
+OBJECTIVE
+Use AWS CLI to create the same topology described in your Practical 3 report: VPC221B (10.221.0.0/16), one public subnet, one private subnet, an Internet Gateway, public/private route tables, a public NAT Gateway with Elastic IP, a public bastion instance and a private EC2 instance without a public IP.
+
+IMPORTANT
+- Commands are written for Bash in Linux, macOS, AWS CloudShell or WSL.
+- This is a cost-bearing practical. A NAT Gateway has hourly and data-processing charges. Delete it when the exercise is complete.
+- Replace MY_PUBLIC_IP/32 and KEY_NAME. The original Practical 3 report did not state the key-pair name or AMI ID.
+- The report's observed private IPs were 10.221.1.79 (bastion) and 10.221.2.61 (private EC2). These are set as requested private IPs below; change them if already in use.
+- Choose an Availability Zone that is available in your account. The example uses ap-south-1a.
+
+1. SET VARIABLES AND CHECK ACCESS
+
+```bash
+set -euo pipefail
+REGION="ap-south-1"
+AZ="ap-south-1a"
+VPC_CIDR="10.221.0.0/16"
+PUBLIC_CIDR="10.221.1.0/24"
+PRIVATE_CIDR="10.221.2.0/24"
+MY_IP_CIDR="MY_PUBLIC_IP/32"       # Replace with your current public IPv4 /32.
+KEY_NAME="YOUR_EXISTING_KEY_PAIR"  # Replace with a key pair in ap-south-1.
+INSTANCE_TYPE="t3.micro"           # Example only; choose a type allowed by your lab.
+BASTION_PRIVATE_IP="10.221.1.79"
+PRIVATE_EC2_IP="10.221.2.61"
+
+aws --version
+aws sts get-caller-identity --region "$REGION"
+aws ec2 describe-availability-zones --region "$REGION" \
+  --query 'AvailabilityZones[?State==`available`].ZoneName' --output table
+aws ec2 describe-key-pairs --region "$REGION" --key-names "$KEY_NAME" --output table
+```
+
+2. CREATE VPC AND SUBNETS
+
+```bash
+VPC_ID=$(aws ec2 create-vpc --region "$REGION" --cidr-block "$VPC_CIDR" \
+  --query 'Vpc.VpcId' --output text)
+aws ec2 create-tags --region "$REGION" --resources "$VPC_ID" \
+  --tags Key=Name,Value=VPC221B
+aws ec2 modify-vpc-attribute --region "$REGION" --vpc-id "$VPC_ID" \
+  --enable-dns-support '{"Value":true}'
+aws ec2 modify-vpc-attribute --region "$REGION" --vpc-id "$VPC_ID" \
+  --enable-dns-hostnames '{"Value":true}'
+
+PUBLIC_SUBNET_ID=$(aws ec2 create-subnet --region "$REGION" --vpc-id "$VPC_ID" \
+  --availability-zone "$AZ" --cidr-block "$PUBLIC_CIDR" \
+  --query 'Subnet.SubnetId' --output text)
+PRIVATE_SUBNET_ID=$(aws ec2 create-subnet --region "$REGION" --vpc-id "$VPC_ID" \
+  --availability-zone "$AZ" --cidr-block "$PRIVATE_CIDR" \
+  --query 'Subnet.SubnetId' --output text)
+aws ec2 create-tags --region "$REGION" --resources "$PUBLIC_SUBNET_ID" \
+  --tags Key=Name,Value=PUBLIC-SUBNET221B
+aws ec2 create-tags --region "$REGION" --resources "$PRIVATE_SUBNET_ID" \
+  --tags Key=Name,Value=PRIVATE-SUBNET221B
+aws ec2 modify-subnet-attribute --region "$REGION" --subnet-id "$PUBLIC_SUBNET_ID" \
+  --map-public-ip-on-launch '{"Value":true}'
+aws ec2 modify-subnet-attribute --region "$REGION" --subnet-id "$PRIVATE_SUBNET_ID" \
+  --no-map-public-ip-on-launch
+```
+
+3. CREATE AND ATTACH THE INTERNET GATEWAY
+
+```bash
+IGW_ID=$(aws ec2 create-internet-gateway --region "$REGION" \
+  --query 'InternetGateway.InternetGatewayId' --output text)
+aws ec2 create-tags --region "$REGION" --resources "$IGW_ID" \
+  --tags Key=Name,Value=IGW221B
+aws ec2 attach-internet-gateway --region "$REGION" \
+  --internet-gateway-id "$IGW_ID" --vpc-id "$VPC_ID"
+```
+
+4. CREATE PUBLIC ROUTE TABLE AND ASSOCIATE THE PUBLIC SUBNET
+
+```bash
+PUBLIC_RTB_ID=$(aws ec2 create-route-table --region "$REGION" --vpc-id "$VPC_ID" \
+  --query 'RouteTable.RouteTableId' --output text)
+aws ec2 create-tags --region "$REGION" --resources "$PUBLIC_RTB_ID" \
+  --tags Key=Name,Value=PUBLIC-RT221B
+aws ec2 create-route --region "$REGION" --route-table-id "$PUBLIC_RTB_ID" \
+  --destination-cidr-block 0.0.0.0/0 --gateway-id "$IGW_ID"
+PUBLIC_ASSOC_ID=$(aws ec2 associate-route-table --region "$REGION" \
+  --route-table-id "$PUBLIC_RTB_ID" --subnet-id "$PUBLIC_SUBNET_ID" \
+  --query 'AssociationId' --output text)
+```
+
+5. CREATE NAT GATEWAY WITH ELASTIC IP
+
+```bash
+EIP_ALLOC_ID=$(aws ec2 allocate-address --region "$REGION" --domain vpc \
+  --query 'AllocationId' --output text)
+NAT_ID=$(aws ec2 create-nat-gateway --region "$REGION" \
+  --subnet-id "$PUBLIC_SUBNET_ID" --allocation-id "$EIP_ALLOC_ID" \
+  --connectivity-type public --query 'NatGateway.NatGatewayId' --output text)
+aws ec2 wait nat-gateway-available --region "$REGION" --nat-gateway-ids "$NAT_ID"
+```
+
+6. CREATE PRIVATE ROUTE TABLE AND ROUTE TRAFFIC THROUGH NAT
+
+```bash
+PRIVATE_RTB_ID=$(aws ec2 create-route-table --region "$REGION" --vpc-id "$VPC_ID" \
+  --query 'RouteTable.RouteTableId' --output text)
+aws ec2 create-tags --region "$REGION" --resources "$PRIVATE_RTB_ID" \
+  --tags Key=Name,Value=PRIVATE-RT221B
+PRIVATE_ASSOC_ID=$(aws ec2 associate-route-table --region "$REGION" \
+  --route-table-id "$PRIVATE_RTB_ID" --subnet-id "$PRIVATE_SUBNET_ID" \
+  --query 'AssociationId' --output text)
+aws ec2 create-route --region "$REGION" --route-table-id "$PRIVATE_RTB_ID" \
+  --destination-cidr-block 0.0.0.0/0 --nat-gateway-id "$NAT_ID"
+```
+
+7. CREATE SECURITY GROUPS
+The bastion accepts SSH only from your current IP. The private instance accepts SSH only from the bastion security group.
+
+```bash
+BASTION_SG_ID=$(aws ec2 create-security-group --region "$REGION" \
+  --group-name BASTION-SG221B --description "Bastion access for VPC221B" \
+  --vpc-id "$VPC_ID" --query 'GroupId' --output text)
+aws ec2 authorize-security-group-ingress --region "$REGION" \
+  --group-id "$BASTION_SG_ID" --protocol tcp --port 22 --cidr "$MY_IP_CIDR"
+
+PRIVATE_SG_ID=$(aws ec2 create-security-group --region "$REGION" \
+  --group-name PRIVATE-SG221B --description "Private EC2 access from bastion only" \
+  --vpc-id "$VPC_ID" --query 'GroupId' --output text)
+aws ec2 authorize-security-group-ingress --region "$REGION" \
+  --group-id "$PRIVATE_SG_ID" --protocol tcp --port 22 --source-group "$BASTION_SG_ID"
+```
+
+8. GET AN AMAZON LINUX 2023 AMI ID
+The report does not state its AMI ID. This command selects the current x86_64 Amazon Linux 2023 image in ap-south-1. Change the AMI if your course requires another image/architecture.
+
+```bash
+AMI_ID=$(aws ssm get-parameter --region "$REGION" \
+  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
+  --query 'Parameter.Value' --output text)
+echo "AMI_ID=$AMI_ID"
+```
+
+9. LAUNCH THE PUBLIC BASTION INSTANCE
+
+```bash
+BASTION_ID=$(aws ec2 run-instances --region "$REGION" \
+  --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" --key-name "$KEY_NAME" \
+  --subnet-id "$PUBLIC_SUBNET_ID" --security-group-ids "$BASTION_SG_ID" \
+  --associate-public-ip-address --private-ip-address "$BASTION_PRIVATE_IP" \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=EC2-PUBLIC221B}]' \
+  --query 'Instances[0].InstanceId' --output text)
+```
+
+10. LAUNCH THE PRIVATE INSTANCE WITHOUT A PUBLIC IP
+
+```bash
+PRIVATE_INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" \
+  --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" --key-name "$KEY_NAME" \
+  --subnet-id "$PRIVATE_SUBNET_ID" --security-group-ids "$PRIVATE_SG_ID" \
+  --no-associate-public-ip-address --private-ip-address "$PRIVATE_EC2_IP" \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=EC2-PRIVATE221B}]' \
+  --query 'Instances[0].InstanceId' --output text)
+aws ec2 wait instance-running --region "$REGION" --instance-ids "$BASTION_ID" "$PRIVATE_INSTANCE_ID"
+aws ec2 describe-instances --region "$REGION" --instance-ids "$BASTION_ID" "$PRIVATE_INSTANCE_ID" \
+  --query 'Reservations[].Instances[].[InstanceId,State.Name,PrivateIpAddress,PublicIpAddress,Placement.AvailabilityZone]' \
+  --output table
+```
+
+If either requested private IP is already used, choose a free address in the appropriate subnet and rerun the affected instance launch command. The private instance should show no PublicIpAddress.
+
+11. CONNECT THROUGH THE BASTION AND TEST NAT EGRESS
+From your own computer, use the same private key for agent forwarding (do not copy the private key onto the bastion):
+
+```bash
+ssh-add ./YOUR_KEY.pem
+ssh -A -i YOUR_KEY.pem ec2-user@BASTION_PUBLIC_IP
+# Run this from the bastion shell:
+ssh ec2-user@10.221.2.61
+# Run these from the private EC2 shell:
+curl -s https://checkip.amazonaws.com
+curl -I https://aws.amazon.com
+```
+
+The external IP shown from the private instance should be the NAT Gateway Elastic IP. Your report recorded 3.111.80.121; a new NAT Gateway will normally receive a different Elastic IP.
+
+12. VERIFY NETWORK RESOURCES
+
+```bash
+aws ec2 describe-vpcs --region "$REGION" --vpc-ids "$VPC_ID" --output table
+aws ec2 describe-subnets --region "$REGION" --subnet-ids "$PUBLIC_SUBNET_ID" "$PRIVATE_SUBNET_ID" --output table
+aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$PUBLIC_RTB_ID" "$PRIVATE_RTB_ID" --output table
+aws ec2 describe-internet-gateways --region "$REGION" --internet-gateway-ids "$IGW_ID" --output table
+aws ec2 describe-nat-gateways --region "$REGION" --nat-gateway-ids "$NAT_ID" --output table
+aws ec2 describe-addresses --region "$REGION" --allocation-ids "$EIP_ALLOC_ID" --output table
+```
+
+13. CLEANUP - RUN ONLY AFTER SAVING ANY REQUIRED EVIDENCE
+
+```bash
+# Terminate both instances and wait for termination.
+aws ec2 terminate-instances --region "$REGION" --instance-ids "$BASTION_ID" "$PRIVATE_INSTANCE_ID"
+aws ec2 wait instance-terminated --region "$REGION" --instance-ids "$BASTION_ID" "$PRIVATE_INSTANCE_ID"
+
+# Delete NAT and release the Elastic IP after NAT deletion completes.
+aws ec2 delete-nat-gateway --region "$REGION" --nat-gateway-id "$NAT_ID"
+aws ec2 wait nat-gateway-deleted --region "$REGION" --nat-gateway-ids "$NAT_ID"
+aws ec2 release-address --region "$REGION" --allocation-id "$EIP_ALLOC_ID"
+
+# Remove route-table associations and delete custom route tables.
+aws ec2 disassociate-route-table --region "$REGION" --association-id "$PRIVATE_ASSOC_ID"
+aws ec2 disassociate-route-table --region "$REGION" --association-id "$PUBLIC_ASSOC_ID"
+aws ec2 delete-route-table --region "$REGION" --route-table-id "$PRIVATE_RTB_ID"
+aws ec2 delete-route-table --region "$REGION" --route-table-id "$PUBLIC_RTB_ID"
+
+# Delete security groups and subnets, then detach/delete the IGW and VPC.
+aws ec2 delete-security-group --region "$REGION" --group-id "$PRIVATE_SG_ID"
+aws ec2 delete-security-group --region "$REGION" --group-id "$BASTION_SG_ID"
+aws ec2 delete-subnet --region "$REGION" --subnet-id "$PRIVATE_SUBNET_ID"
+aws ec2 delete-subnet --region "$REGION" --subnet-id "$PUBLIC_SUBNET_ID"
+aws ec2 detach-internet-gateway --region "$REGION" --internet-gateway-id "$IGW_ID" --vpc-id "$VPC_ID"
+aws ec2 delete-internet-gateway --region "$REGION" --internet-gateway-id "$IGW_ID"
+aws ec2 delete-vpc --region "$REGION" --vpc-id "$VPC_ID"
+```
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/vpc/latest/userguide/create-vpc.html
+https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html
+https://docs.aws.amazon.com/cli/latest/reference/ec2/index.html

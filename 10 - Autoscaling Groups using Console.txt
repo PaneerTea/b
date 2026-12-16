@@ -1,0 +1,126 @@
+AUTO SCALING GROUPS USING THE AWS MANAGEMENT CONSOLE
+Exam question numbers: 10 and 23
+MATCHED TO YOUR PRACTICAL 6 REPORT: EC2 Auto Scaling Group
+
+OBJECTIVE
+Create a launch template and Auto Scaling Group, spread instances across three Availability Zones, attach a new internet-facing Application Load Balancer, and configure target tracking on average CPU utilisation. Demonstrate scale-out from 2 to 4 instances and return capacity to 2.
+
+REFERENCE CONFIGURATION FROM YOUR REPORT
+Region: ap-south-1 (Mumbai); VPC: default VPC
+Instance security group: paras-asg-sg (HTTP TCP 80 from anywhere; SSH TCP 22 from your public IP)
+Launch template: paras-asg-lt, version 1
+AMI: Amazon Linux 2023; instance type: t3.micro
+Key pair: ec2-lb-assignment-key
+Auto Scaling Group: paras-asg
+Subnets: default VPC subnets in ap-south-1a, ap-south-1b and ap-south-1c; Balanced best effort distribution
+Load balancer: paras-asg-alb, internet-facing, HTTP listener 80
+Target group: paras-asg-tg; ELB health checks enabled
+Capacity: desired 2, minimum 2, maximum 4
+Target tracking: Average CPU utilization = 50%; instance warmup = 60 seconds
+
+STEP 1 - CREATE THE INSTANCE SECURITY GROUP
+1. Set Region to Asia Pacific (Mumbai) ap-south-1.
+2. Open EC2 > Network & Security > Security Groups > Create security group.
+3. Name: paras-asg-sg. Select the default VPC.
+4. Add inbound HTTP, TCP 80, source 0.0.0.0/0 so the demonstration web page can be opened in a browser.
+5. Add inbound SSH, TCP 22, source YOUR_CURRENT_PUBLIC_IP/32 so you can connect to an instance for CPU-load testing. Do not open SSH to everyone.
+6. Keep outbound traffic allowed and create the security group.
+
+STEP 2 - CREATE THE LAUNCH TEMPLATE
+1. Open EC2 > Instances > Launch Templates > Create launch template.
+2. Name: paras-asg-lt. Description: Launch template for Practical 6 Auto Scaling Group.
+3. Application and OS Images: Amazon Linux 2023 (x86_64).
+4. Instance type: t3.micro.
+5. Key pair: ec2-lb-assignment-key.
+6. Network settings / Security groups: select existing paras-asg-sg. Do not select a fixed subnet in the launch template; the Auto Scaling Group controls subnet placement.
+7. Under Advanced details, locate User data and paste the script below.
+8. Create launch template. Confirm its default version is 1.
+
+USER DATA SCRIPT - APACHE PAGE WITH THE INSTANCE'S PRIVATE IP
+
+```bash
+#!/bin/bash
+set -euxo pipefail
+dnf install -y httpd
+systemctl enable --now httpd
+TOKEN=$(curl -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+PRIVATE_IP=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
+cat > /var/www/html/index.html <<EOF
+<h1>Welcome to ASG server</h1>
+<p>Private IP: ${PRIVATE_IP}</p>
+EOF
+```
+
+STEP 3 - CREATE THE AUTO SCALING GROUP
+1. Open EC2 > Auto Scaling > Auto Scaling Groups > Create Auto Scaling group.
+2. Auto Scaling group name: paras-asg.
+3. Choose launch template paras-asg-lt and version 1 (Default). Choose Next.
+4. Network: select the default VPC.
+5. Availability Zones and subnets: select the default VPC subnets in ap-south-1a, ap-south-1b and ap-south-1c. Choose Balanced best effort distribution where offered. Confirm all three AZs are selected.
+6. Choose Next to configure integrations.
+
+STEP 4 - ATTACH A NEW LOAD BALANCER
+1. Under Load balancing, choose Attach to a new load balancer.
+2. Load balancer type: Application Load Balancer.
+3. Name: paras-asg-alb. Scheme: Internet-facing. Listener: HTTP, port 80.
+4. Create/select a new target group named paras-asg-tg. Use HTTP port 80 and health check path /.
+5. Enable Elastic Load Balancing (ELB) health checks so Auto Scaling can replace instances that fail load-balancer health checks.
+6. Ensure the ALB is mapped to public subnets in at least two Availability Zones. If the wizard asks for a security group, use the public HTTP lab security group or create an ALB-specific group allowing HTTP 80 from the internet.
+7. Continue through the wizard. The ASG should register new instances with paras-asg-tg automatically.
+
+STEP 5 - SET GROUP SIZE
+In Group size / capacity settings enter:
+- Desired capacity: 2
+- Minimum capacity: 2
+- Maximum capacity: 4
+
+STEP 6 - CONFIGURE THE TARGET-TRACKING SCALING POLICY
+1. Choose Target tracking scaling policy.
+2. Metric: Average CPU utilization.
+3. Target value: 50.
+4. Instance warmup: 60 seconds.
+5. Review the details and create the Auto Scaling Group.
+
+STEP 7 - VERIFY INITIAL CAPACITY AND TARGET HEALTH
+1. Open Auto Scaling Groups > paras-asg > Details / Activity.
+2. Confirm minimum 2, desired 2, maximum 4.
+3. Open Instance management. Wait until the two instances are InService and Healthy.
+4. Open EC2 > Instances. Confirm both instances are Running and pass the EC2 status checks (your report records 3/3).
+5. Open Target Groups > paras-asg-tg > Targets. Confirm both instances are registered and Healthy.
+6. Open Load Balancers > paras-asg-alb and copy its DNS name. Open it in a browser and refresh several times. The page shows the private IP of the instance that served the request; the value should vary across requests when traffic reaches both targets.
+
+STEP 8 - DEMONSTRATE SCALE-OUT ABOVE 50% CPU
+1. Connect to one of the ASG instances using EC2 Instance Connect or SSH from your allowed public IP.
+2. Generate CPU load with stress-ng (as used in your report). If it is already installed, run for example:
+
+   stress-ng --cpu 2 --cpu-load 100 --timeout 10m
+
+3. In CloudWatch > Alarms, inspect the target-tracking alarm. Your report observed AlarmHigh enter In alarm when CPUUtilization exceeded 50 for three datapoints.
+4. Wait for the scaling policy to act. In Auto Scaling Groups > paras-asg > Activity, look for the launch activities.
+5. Verify desired capacity increases from 2 to 4, EC2 shows four Running instances, and paras-asg-tg shows four healthy targets. Scaling takes time; do not expect an instant change.
+
+STEP 9 - DEMONSTRATE SCALE-IN / RETURN TO TWO INSTANCES
+Your report notes that target tracking may wait around 15 minutes of low CPU before scaling in. To finish the classroom demonstration sooner, it set desired capacity back to 2 manually.
+1. Open Auto Scaling Groups > paras-asg > Details > Edit.
+2. Keep minimum capacity 2 and maximum capacity 4; change desired capacity from 4 back to 2.
+3. Save. Auto Scaling selects two extra instances for termination.
+4. In Activity, observe the termination activities. In paras-asg-tg, the removed targets may show Draining before disappearing. Confirm capacity returns to 2 and the two remaining targets are Healthy.
+
+VERIFICATION CHECKLIST
+[ ] Launch template paras-asg-lt uses Amazon Linux 2023, t3.micro, ec2-lb-assignment-key and paras-asg-sg.
+[ ] User data installs/starts Apache and writes the instance's private IP to index.html.
+[ ] ASG paras-asg spans the three default-VPC subnets in ap-south-1a/b/c.
+[ ] paras-asg-alb is internet-facing with an HTTP port 80 listener and target group paras-asg-tg.
+[ ] Initial capacity is min 2 / desired 2 / max 4.
+[ ] CPU target tracking is Average CPU 50%, warmup 60 seconds.
+[ ] Scale-out test increases capacity to 4 and all four targets become Healthy.
+[ ] Desired capacity is returned to 2; extra instances drain/terminate.
+
+CLEANUP / COST CONTROL
+EC2 instances and the ALB incur charges while running. After saving evidence, delete Auto Scaling Group paras-asg (choose the option that terminates its instances), then delete paras-asg-alb and paras-asg-tg if they remain. Delete launch template paras-asg-lt. Delete paras-asg-sg only after no instance or load balancer uses it. Check for unused EBS volumes. Never delete resources shared with another practical.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/autoscaling/ec2/userguide/create-launch-template.html
+https://docs.aws.amazon.com/autoscaling/ec2/userguide/create-asg-launch-template.html
+https://docs.aws.amazon.com/autoscaling/ec2/userguide/policy_creating.html
+https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-application-load-balancer.html

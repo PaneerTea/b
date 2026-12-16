@@ -1,0 +1,96 @@
+IAM OPERATIONS USING THE AWS MANAGEMENT CONSOLE
+Exam question numbers: 6 and 19
+
+OBJECTIVE
+Practise IAM users, groups, policies, roles, permissions, access keys, MFA, policy evaluation and safe removal using the AWS Management Console.
+
+SECURITY RULES BEFORE STARTING
+- Prefer IAM Identity Center / federation and temporary credentials for human users. IAM users with long-term passwords or keys are generally for specific legacy or service needs.
+- Never use the AWS account root user for routine work. Protect root with MFA.
+- Grant least privilege. Do not attach AdministratorAccess merely to make a practical work.
+- Do not create access keys for a user who only needs console access.
+- IAM is global; choose the IAM console, not a per-Region IAM service.
+
+STEP 1 - OPEN IAM AND INSPECT THE ACCOUNT
+1. Open https://console.aws.amazon.com/iam/.
+2. In the navigation pane, inspect Dashboard, Users, User groups, Roles, Policies and Account settings.
+3. Note the account ID and avoid changing existing production users or roles. Use names beginning CCF-Lab- for this exercise.
+
+STEP 2 - CREATE A CUSTOMER-MANAGED POLICY
+1. Choose Policies > Create policy.
+2. Open the JSON editor.
+3. Use a small example policy that allows listing one lab bucket and reading its objects. Replace ccf-your-unique-bucket with a bucket you own:
+
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::ccf-your-unique-bucket"},
+       {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::ccf-your-unique-bucket/*"}
+     ]
+   }
+
+4. Choose Next. Name the policy CCF-Lab-S3ReadOnly. Add a description and create the policy.
+5. This is a customer-managed policy. AWS-managed policies are maintained by AWS; inline policies are embedded directly in one IAM identity.
+
+STEP 3 - CREATE AN IAM USER
+1. Choose Users > Create user.
+2. Enter CCF-Lab-User.
+3. For access type, choose only what the exercise requires. If a console password option is shown and the examiner expects console sign-in, enable console access, set a temporary password and require a password change. Do not create an access key for console-only use.
+4. Add the user to a group in the next step if the wizard offers it; otherwise create the user and add it afterward.
+5. Create the user. Save any one-time credentials securely and do not put them in screenshots or shared text files.
+
+STEP 4 - CREATE A GROUP AND GRANT PERMISSIONS THROUGH THE GROUP
+1. Choose User groups > Create group.
+2. Group name: CCF-Lab-Readers.
+3. Under Add users to group, select CCF-Lab-User.
+4. Under Attach permissions policies, search for CCF-Lab-S3ReadOnly and select it.
+5. Choose Create group.
+6. Open the group and inspect its Permissions tab and Users tab. Group membership is the preferred way to manage common user permissions.
+
+STEP 5 - ATTACH A POLICY DIRECTLY TO A USER (DEMONSTRATION ONLY)
+1. Open Users > CCF-Lab-User > Permissions.
+2. Choose Add permissions > Attach policies directly.
+3. Attach a narrowly scoped policy only if the lab explicitly asks for direct user permissions. In a real design, prefer group permissions where possible.
+4. Observe the difference between policies attached directly to the user and policies inherited from a group. Remove any extra policy after the demonstration.
+
+STEP 6 - CREATE AN IAM ROLE FOR EC2
+1. Choose Roles > Create role.
+2. Trusted entity type: AWS service.
+3. Service/use case: EC2. Choose the EC2 use case and continue.
+4. Add a permissions policy suitable for the task. For the lab, use the customer-managed CCF-Lab-S3ReadOnly policy created above if the wizard permits it. Do not select broad permissions unnecessarily.
+5. Role name: CCF-Lab-EC2-S3-Role. Review the trusted entity and permissions, then create the role.
+6. Open the role and inspect Trust relationships and Permissions. The trust policy controls WHO can assume the role; the permissions policy controls WHAT the role can do.
+7. When created through the IAM console for EC2, AWS also creates the associated instance profile. To use it, select the role under EC2 > Instances > select instance > Actions > Security > Modify IAM role.
+
+STEP 7 - CREATE AND INSPECT AN INLINE POLICY
+1. Open Roles > CCF-Lab-EC2-S3-Role > Add permissions > Create inline policy.
+2. Select the JSON editor and enter a narrow example, such as allowing `s3:ListBucket` for the one lab bucket.
+3. Choose Next, name it CCF-Lab-Inline-List, and create it.
+4. Return to the role's Permissions tab and distinguish the inline policy from attached managed policies.
+
+STEP 8 - MFA AND CREDENTIALS
+1. For a human identity, enable MFA using the supported IAM or IAM Identity Center flow. Open the identity's Security credentials / MFA section and follow the QR-code authenticator setup.
+2. For the root account, sign in as root only for account-level security tasks and enable MFA in the root security credentials page.
+3. If the assignment specifically requests an access key, open Users > CCF-Lab-User > Security credentials > Create access key and choose the use case shown by AWS. Download or copy the secret once and store it in a secure password manager or secret store. Never put it in a TXT file, source repository or screenshot.
+4. Rotate or deactivate access keys that are no longer needed. Delete keys only after confirming dependent applications no longer use them.
+
+STEP 9 - USE THE POLICY SIMULATOR / ACCESS ANALYZER
+1. Open the IAM Policy Simulator (where available) or use IAM Access Analyzer to validate the intended permissions.
+2. Test an allowed action (for example s3:GetObject on the lab bucket) and a denied action (for example s3:DeleteObject).
+3. Remember that explicit Deny overrides Allow. A policy being attached does not guarantee an action succeeds; resource policies, permissions boundaries, SCPs, session policies and other controls may also restrict access.
+
+STEP 10 - CLEANUP
+1. Detach any directly attached policy from CCF-Lab-User.
+2. Remove CCF-Lab-User from CCF-Lab-Readers, then delete the group.
+3. Delete CCF-Lab-User after disabling/deleting any access keys and console credentials.
+4. Detach managed policies from CCF-Lab-EC2-S3-Role, delete its inline policy, remove the role from any instance profile if needed, then delete the role.
+5. Delete CCF-Lab-S3ReadOnly only after it is detached from all users, groups and roles. Do not delete an existing policy used by another workload.
+
+EXPECTED RESULT
+You should be able to identify and demonstrate a user, group, managed policy, inline policy, service role, role trust relationship, MFA configuration and access-key lifecycle, while keeping all permissions scoped to the lab.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/IAM/latest/UserGuide/id_users_create.html
+https://docs.aws.amazon.com/IAM/latest/UserGuide/id_groups_create.html
+https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-service.html
+https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html

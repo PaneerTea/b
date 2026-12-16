@@ -1,0 +1,143 @@
+APPLICATION LOAD BALANCER USING AWS CLI COMMANDS
+Exam question numbers: 12 and 25
+CLI EQUIVALENT OF YOUR PRACTICAL 5 REPORT: EC2 Load Balancer
+
+OBJECTIVE
+Create paras-alb-sg, target group paras-web-tg, internet-facing ALB paras-ec2-alb and an HTTP:80 listener. Register the two already-running Amazon Linux web instances paras-web-a and paras-web-b created with the Practical 5 instance configuration.
+
+IMPORTANT
+This CLI solution creates the load-balancing resources. Launch the two EC2 web instances first using the Practical 5 configuration: Amazon Linux 2023, t3.micro, key pair ec2-lb-assignment-key, User Data that installs Apache and writes the instance ID/private IP/AZ, and security group paras-ec2-sg. The two instance IDs and two public subnet IDs are account-specific placeholders below.
+
+1. SET VARIABLES AND CHECK EXISTING INSTANCES
+
+```bash
+set -euo pipefail
+REGION="ap-south-1"
+VPC_ID="vpc-REPLACE_WITH_DEFAULT_VPC_ID"
+PUBLIC_SUBNET_A="subnet-REPLACE_PUBLIC_SUBNET_IN_AZ_A"
+PUBLIC_SUBNET_B="subnet-REPLACE_PUBLIC_SUBNET_IN_AZ_B"
+INSTANCE_ID_A="i-REPLACE_WITH_PARAS_WEB_A_ID"
+INSTANCE_ID_B="i-REPLACE_WITH_PARAS_WEB_B_ID"
+INSTANCE_SG_ID="sg-REPLACE_WITH_PARAS_EC2_SG_ID"
+MY_IP_CIDR="YOUR_PUBLIC_IP/32"
+
+ALB_SG_NAME="paras-alb-sg"
+TG_NAME="paras-web-tg"
+ALB_NAME="paras-ec2-alb"
+
+aws sts get-caller-identity --region "$REGION"
+aws ec2 describe-subnets --region "$REGION" --subnet-ids "$PUBLIC_SUBNET_A" "$PUBLIC_SUBNET_B" --output table
+aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID_A" "$INSTANCE_ID_B" --output table
+```
+
+Confirm the instances and public subnets are in VPC_ID and the two subnets belong to different Availability Zones. Both instances must be running and Apache must return HTTP successfully on port 80.
+
+2. CREATE paras-alb-sg
+
+```bash
+ALB_SG_ID=$(aws ec2 create-security-group --region "$REGION" \
+  --group-name "$ALB_SG_NAME" \
+  --description "Public HTTP access to Practical 5 ALB" \
+  --vpc-id "$VPC_ID" --query GroupId --output text)
+aws ec2 authorize-security-group-ingress --region "$REGION" \
+  --group-id "$ALB_SG_ID" --protocol tcp --port 80 --cidr 0.0.0.0/0
+```
+
+3. ALLOW HTTP FROM THE ALB TO THE EC2 TARGETS
+
+```bash
+aws ec2 authorize-security-group-ingress --region "$REGION" \
+  --group-id "$INSTANCE_SG_ID" --protocol tcp --port 80 --source-group "$ALB_SG_ID"
+```
+
+The report's paras-ec2-sg also allows direct HTTP testing from your public IP and SSH from your public IP /32. Add these rules to the instance security group if direct browser testing or SSH is required. If an equivalent rule already exists, do not add a duplicate.
+
+```bash
+aws ec2 authorize-security-group-ingress --region "$REGION" \
+  --group-id "$INSTANCE_SG_ID" --protocol tcp --port 80 --cidr "$MY_IP_CIDR"
+aws ec2 authorize-security-group-ingress --region "$REGION" \
+  --group-id "$INSTANCE_SG_ID" --protocol tcp --port 22 --cidr "$MY_IP_CIDR"
+```
+
+4. CREATE paras-web-tg AND REGISTER BOTH INSTANCES
+
+```bash
+TG_ARN=$(aws elbv2 create-target-group --region "$REGION" \
+  --name "$TG_NAME" --protocol HTTP --port 80 --vpc-id "$VPC_ID" \
+  --target-type instance --health-check-protocol HTTP --health-check-path / \
+  --matcher HttpCode=200-399 \
+  --query 'TargetGroups[0].TargetGroupArn' --output text)
+echo "TG_ARN=$TG_ARN"
+
+aws elbv2 register-targets --region "$REGION" --target-group-arn "$TG_ARN" \
+  --targets "Id=$INSTANCE_ID_A,Port=80" "Id=$INSTANCE_ID_B,Port=80"
+```
+
+5. CREATE paras-ec2-alb
+
+```bash
+ALB_ARN=$(aws elbv2 create-load-balancer --region "$REGION" \
+  --name "$ALB_NAME" --type application --scheme internet-facing \
+  --ip-address-type ipv4 \
+  --subnets "$PUBLIC_SUBNET_A" "$PUBLIC_SUBNET_B" \
+  --security-groups "$ALB_SG_ID" \
+  --query 'LoadBalancers[0].LoadBalancerArn' --output text)
+echo "ALB_ARN=$ALB_ARN"
+```
+
+6. CREATE HTTP LISTENER ON PORT 80
+
+```bash
+LISTENER_ARN=$(aws elbv2 create-listener --region "$REGION" \
+  --load-balancer-arn "$ALB_ARN" --protocol HTTP --port 80 \
+  --default-actions "Type=forward,TargetGroupArn=$TG_ARN" \
+  --query 'Listeners[0].ListenerArn' --output text)
+echo "LISTENER_ARN=$LISTENER_ARN"
+```
+
+7. VERIFY LOAD BALANCER, TARGET HEALTH AND WEB PAGE
+
+```bash
+aws elbv2 describe-load-balancers --region "$REGION" --load-balancer-arns "$ALB_ARN" \
+  --query 'LoadBalancers[0].[LoadBalancerName,State.Code,DNSName,Scheme]' --output table
+aws elbv2 describe-target-health --region "$REGION" --target-group-arn "$TG_ARN" --output table
+ALB_DNS=$(aws elbv2 describe-load-balancers --region "$REGION" \
+  --load-balancer-arns "$ALB_ARN" --query 'LoadBalancers[0].DNSName' --output text)
+echo "Open http://$ALB_DNS in a browser"
+```
+
+Wait until the ALB is Active and both targets are Healthy. Repeated browser requests should show the different instance ID / private IP / AZ values written by your Practical 5 User Data script.
+
+8. FAULT-TOLERANCE TEST (OPTIONAL, AS IN YOUR REPORT)
+Stop one instance; do not terminate it. Wait for its target to become Unhealthy, then start it again and wait for Healthy status.
+
+```bash
+aws ec2 stop-instances --region "$REGION" --instance-ids "$INSTANCE_ID_B"
+aws elbv2 describe-target-health --region "$REGION" --target-group-arn "$TG_ARN" --output table
+# After recording the unhealthy target and testing the ALB through the remaining healthy target:
+aws ec2 start-instances --region "$REGION" --instance-ids "$INSTANCE_ID_B"
+aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID_B"
+aws elbv2 describe-target-health --region "$REGION" --target-group-arn "$TG_ARN" --output table
+```
+
+Health checks take time. The target should return to Healthy after the instance and Apache are available again.
+
+CLEANUP
+Delete only resources created for this practical. If the instances are shared, do not terminate them. Remove the ALB, wait until it is deleted, then delete the target group. Remove the ingress rule from paras-ec2-sg and delete paras-alb-sg after no resource uses it.
+
+```bash
+aws elbv2 delete-load-balancer --region "$REGION" --load-balancer-arn "$ALB_ARN"
+aws elbv2 wait load-balancers-deleted --region "$REGION" --load-balancer-arns "$ALB_ARN"
+aws elbv2 delete-target-group --region "$REGION" --target-group-arn "$TG_ARN"
+aws ec2 revoke-security-group-ingress --region "$REGION" \
+  --group-id "$INSTANCE_SG_ID" --protocol tcp --port 80 --source-group "$ALB_SG_ID"
+aws ec2 delete-security-group --region "$REGION" --group-id "$ALB_SG_ID"
+```
+
+COST NOTE
+An Application Load Balancer incurs hourly and capacity-unit charges while provisioned. Delete it after the practical.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-application-load-balancer.html
+https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-target-group.html
+https://docs.aws.amazon.com/cli/latest/reference/elbv2/index.html

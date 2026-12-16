@@ -1,0 +1,123 @@
+APPLICATION LOAD BALANCER USING THE AWS MANAGEMENT CONSOLE
+Exam question numbers: 9 and 22
+MATCHED TO YOUR PRACTICAL 5 REPORT: EC2 Load Balancer
+
+OBJECTIVE
+Launch two Amazon Linux 2023 web-server instances, create a target group, create an internet-facing Application Load Balancer (ALB), forward HTTP traffic to healthy targets, and demonstrate fault tolerance by stopping and restarting one instance.
+
+REFERENCE CONFIGURATION FROM YOUR REPORT
+Region: Mumbai (ap-south-1); VPC: default VPC
+ALB security group: paras-alb-sg (HTTP TCP 80 from 0.0.0.0/0)
+EC2 security group: paras-ec2-sg (HTTP 80 from the ALB SG and your public IP for direct testing; SSH 22 from your public IP /32)
+Instances: Amazon Linux 2023, t3.micro, key pair ec2-lb-assignment-key
+Instance tags: paras-web-a and paras-web-b
+Target group: paras-web-tg (Instances, HTTP:80, health path /)
+Application Load Balancer: paras-ec2-alb (internet-facing, IPv4, HTTP listener 80)
+
+STEP 1 - SET REGION AND CREATE THE ALB SECURITY GROUP
+1. Sign in to AWS. Set Region to Asia Pacific (Mumbai) ap-south-1.
+2. Open EC2 > Network & Security > Security Groups > Create security group.
+3. Name: paras-alb-sg. Description: public HTTP access to the Application Load Balancer. VPC: default VPC.
+4. Add inbound rule: HTTP, TCP, port 80, source 0.0.0.0/0.
+5. Keep the default outbound rule and create the security group.
+
+STEP 2 - CREATE THE EC2 SECURITY GROUP
+1. Choose Create security group.
+2. Name: paras-ec2-sg. Select the same default VPC.
+3. Add inbound HTTP TCP 80 with source paras-alb-sg (select the security-group reference).
+4. For the individual browser tests in your report, also add HTTP TCP 80 with source YOUR_CURRENT_PUBLIC_IP/32.
+5. Add SSH TCP 22 with source YOUR_CURRENT_PUBLIC_IP/32 only. Do not expose SSH to 0.0.0.0/0.
+6. Keep outbound traffic allowed and create the group.
+
+STEP 3 - LAUNCH TWO AMAZON LINUX WEB INSTANCES
+Use the same settings for both instances. To ensure the instances are in different Availability Zones, launch one in each public subnet / AZ rather than assuming a two-instance launch will distribute them across AZs.
+
+For paras-web-a:
+1. Open EC2 > Instances > Launch instances.
+2. Name: paras-web-a.
+3. Application and OS Images: Amazon Linux 2023 (x86_64).
+4. Instance type: t3.micro.
+5. Key pair: ec2-lb-assignment-key.
+6. Network settings: default VPC; choose a public subnet in the first AZ; enable Auto-assign public IP; select existing security group paras-ec2-sg.
+7. Expand Advanced details and paste the User Data script below into User data.
+8. Launch instance and wait until Running.
+
+For paras-web-b, repeat with Name paras-web-b and choose a public subnet in a DIFFERENT Availability Zone. Use the same AMI, instance type, key pair, security group and User Data.
+
+USER DATA SCRIPT - INSTALL APACHE AND SHOW INSTANCE DETAILS
+Paste this in the Advanced details > User data field for both instances:
+
+```bash
+#!/bin/bash
+set -euxo pipefail
+dnf install -y httpd
+systemctl enable --now httpd
+TOKEN=$(curl -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+INSTANCE_ID=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+PRIVATE_IP=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
+AZ=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+cat > /var/www/html/index.html <<EOF
+<h1>Welcome to server ${INSTANCE_ID}</h1>
+<p>Private IP: ${PRIVATE_IP}</p>
+<p>Availability Zone: ${AZ}</p>
+EOF
+```
+
+STEP 4 - VERIFY BOTH EC2 INSTANCES
+1. In EC2 > Instances, confirm paras-web-a and paras-web-b are Running and pass the status checks (your report records 2/2).
+2. Note their Instance IDs, Availability Zones and public IPv4 addresses.
+3. Open each public IPv4 address in a browser using http://PUBLIC-IP. Each page should show its own instance ID, private IP and AZ. If a page does not load, check the User Data log, httpd service and security-group rules.
+
+STEP 5 - CREATE THE TARGET GROUP
+1. In EC2 > Load Balancing > Target Groups, choose Create target group.
+2. Target type: Instances.
+3. Target group name: paras-web-tg.
+4. Protocol: HTTP; Port: 80; IP address type: IPv4.
+5. VPC: same default VPC as paras-web-a and paras-web-b.
+6. Health check protocol: HTTP; Health check path: /.
+7. Choose Next. Select paras-web-a and paras-web-b, confirm port 80, and choose Include as pending below.
+8. Choose Create target group.
+
+STEP 6 - CREATE THE APPLICATION LOAD BALANCER
+1. In EC2 > Load Balancers, choose Create load balancer > Application Load Balancer > Create.
+2. Name: paras-ec2-alb.
+3. Scheme: Internet-facing. IP address type: IPv4.
+4. Network mapping: choose the default VPC and public subnets in at least two different Availability Zones (including the AZs used by the two instances).
+5. Security groups: select paras-alb-sg.
+6. Listener: HTTP, port 80. Default action: Forward to paras-web-tg.
+7. Review and choose Create load balancer. Wait until its state is Active.
+
+STEP 7 - VERIFY TARGET HEALTH
+1. Open Target Groups > paras-web-tg > Targets.
+2. Wait until both paras-web-a and paras-web-b show Healthy.
+3. If either is Unhealthy, inspect the health-check reason. Check the path /, port 80, Apache service, same VPC, and paras-ec2-sg inbound HTTP from paras-alb-sg.
+
+STEP 8 - TEST LOAD BALANCING
+1. Open Load Balancers > paras-ec2-alb and copy its DNS name.
+2. Open http://ALB-DNS-NAME in a browser and refresh / send repeated new requests.
+3. The page should show the instance ID, private IP and Availability Zone. Responses from both paras-web-a and paras-web-b demonstrate distribution across targets. Browser caching or connection reuse can affect which backend is seen on each refresh.
+
+STEP 9 - TEST AN UNHEALTHY TARGET AND RECOVER IT
+1. In EC2 > Instances, select one of the two web instances (for example paras-web-b).
+2. Choose Instance state > Stop instance. Do NOT terminate it.
+3. Wait for target-group health checks to mark the stopped instance Unhealthy. The ALB should send requests only to the remaining healthy instance.
+4. Open the ALB DNS name again and confirm the healthy instance still serves the page.
+5. Select the stopped instance and choose Instance state > Start instance.
+6. Wait until EC2 status checks pass and paras-web-tg shows both targets Healthy again. The ALB can now distribute requests to both targets.
+
+VERIFICATION CHECKLIST
+[ ] paras-alb-sg permits public HTTP 80.
+[ ] paras-ec2-sg allows HTTP from paras-alb-sg, optional direct HTTP from your IP, and SSH from your IP /32.
+[ ] paras-web-a and paras-web-b are running in different AZs and serve individual pages.
+[ ] paras-web-tg has both instances registered and Healthy.
+[ ] paras-ec2-alb is Active with HTTP listener 80 forwarding to paras-web-tg.
+[ ] ALB DNS returns the web page.
+[ ] Stopping one instance makes it Unhealthy; starting it again restores Healthy status.
+
+CLEANUP / COST CONTROL
+ALBs and running EC2 instances incur charges. After saving evidence, terminate the two lab instances if they are not shared. Delete paras-ec2-alb, then delete paras-web-tg. Remove references to paras-alb-sg from paras-ec2-sg if necessary, and delete the security groups only after no resource uses them. Check for unused EBS volumes and Elastic IPs.
+
+OFFICIAL AWS REFERENCES
+https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-application-load-balancer.html
+https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-target-group.html
+https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/user-data.html

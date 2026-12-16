@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODEL="gemini-3.5-flash-lite"
+API_URL="https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+ENCRYPTED_KEY_FILE="${SCRIPT_DIR}/api_key.enc"
+
+MODE="run"
+PROMPT_FOR_PASSPHRASE=0
+PASSPHRASE=""
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  rh-help --encrypt-key [-e | -r PASSPHRASE]
+  rh-help -e "your question"
+  rh-help -r PASSPHRASE "your question"
+
+Options:
+  --encrypt-key          Read a new API key securely and create api_key.enc.
+  -e, --encrypted        Prompt silently for the passphrase, then decrypt.
+  -r PASSPHRASE          Supply the passphrase directly (visible in shell history/process list).
+  -h, --help             Show this help.
+
+The encrypted key file is stored beside this script.
+USAGE
+}
+
+while (($#)); do
+    case "$1" in
+        --encrypt-key)
+            MODE="encrypt"
+            shift
+            ;;
+        -e|--encrypted)
+            PROMPT_FOR_PASSPHRASE=1
+            shift
+            ;;
+        -r)
+            if (($# < 2)); then
+                echo "Error: -r requires a passphrase." >&2
+                usage >&2
+                exit 2
+            fi
+            PASSPHRASE="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -* )
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+for cmd in python3; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "Missing dependency: $cmd" >&2
+        exit 1
+    fi
+done
+
+umask 077
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf -- "$TMP_DIR"' EXIT
+
+# A compact password-derived XOR stream transform. This is obfuscation only:
+# it has no authentication and is not a substitute for standard encryption.
+cipher() {
+    local action="$1"
+    RH_PASSPHRASE="$PASSPHRASE" python3 - "$action" 3<&0 <<'PY'
+import base64
+import hashlib
+import hmac
+import os
+import secrets
+import sys
+
+
+def transform(data: bytes, password: bytes, salt: bytes) -> bytes:
+    key = hashlib.pbkdf2_hmac("sha256", password, salt, 250_000, dklen=32)
+    output = bytearray(len(data))
+    for block_number, offset in enumerate(range(0, len(data), 32)):
+        counter = block_number.to_bytes(8, "big")
+        stream = hmac.new(key, b"rh-help stream" + counter, hashlib.sha256).digest()
+        chunk = data[offset:offset + 32]
+        for i, value in enumerate(chunk):
+            output[offset + i] = value ^ stream[i]
+    return bytes(output)
+
+
+password = os.environ.get("RH_PASSPHRASE", "").encode("utf-8")
+if not password:
+    sys.exit(2)
+action = sys.argv[1]
+data = os.read(3, 10_000_000)
+
+if action == "encrypt":
+    salt = secrets.token_bytes(16)
+    encrypted = transform(data, password, salt)
+    blob = b"RHHELP1" + salt + encrypted
+    sys.stdout.write(base64.urlsafe_b64encode(blob).decode("ascii") + "\n")
+elif action == "decrypt":
+    try:
+        blob = base64.urlsafe_b64decode(data.strip())
+    except Exception:
+        blob = b""
+    if blob.startswith(b"RHHELP1") and len(blob) >= 23:
+        salt, encrypted = blob[7:23], blob[23:]
+        # No password check: a wrong password simply produces unrelated bytes.
+        sys.stdout.buffer.write(transform(encrypted, password, salt))
+    else:
+        # Keep format/decryption failures indistinguishable at this layer.
+        sys.stdout.buffer.write(b"")
+else:
+    sys.exit(2)
+PY
+}
+
+get_passphrase() {
+    if [[ -z "$PASSPHRASE" ]]; then
+        if [[ ! -r /dev/tty ]]; then
+            echo "A terminal is required to enter the passphrase securely." >&2
+            exit 1
+        fi
+        read -r -s -p "Passphrase: " PASSPHRASE </dev/tty
+        printf '\n' >/dev/tty
+    fi
+    if [[ -z "$PASSPHRASE" ]]; then
+        echo "Unable to complete the operation." >&2
+        exit 1
+    fi
+}
+
+if [[ "$MODE" == "encrypt" ]]; then
+    get_passphrase
+    if [[ ! -r /dev/tty ]]; then
+        echo "A terminal is required to enter the API key securely." >&2
+        exit 1
+    fi
+    read -r -s -p "New Gemini API key: " NEW_API_KEY </dev/tty
+    printf '\n' >/dev/tty
+    if [[ -z "$NEW_API_KEY" ]]; then
+        echo "No API key entered." >&2
+        exit 1
+    fi
+
+    if ! printf '%s' "$NEW_API_KEY" | cipher encrypt > "${TMP_DIR}/api_key.enc"; then
+        echo "Unable to create encrypted key file." >&2
+        exit 1
+    fi
+    install -m 600 "${TMP_DIR}/api_key.enc" "$ENCRYPTED_KEY_FILE"
+    unset NEW_API_KEY PASSPHRASE
+    echo "Created: ${ENCRYPTED_KEY_FILE}"
+    echo "Keep the passphrase separate from this file."
+    exit 0
+fi
+
+if ((PROMPT_FOR_PASSPHRASE)) && [[ -n "$PASSPHRASE" ]]; then
+    echo "Use either -e or -r, not both." >&2
+    exit 2
+fi
+if [[ -z "$PASSPHRASE" ]] && (( ! PROMPT_FOR_PASSPHRASE )); then
+    echo "Use -e to enter the passphrase privately, or -r PASSPHRASE." >&2
+    usage >&2
+    exit 2
+fi
+if (($# == 0)); then
+    usage >&2
+    exit 1
+fi
+PROMPT="$*"
+
+for cmd in curl jq; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "Missing dependency: $cmd" >&2
+        exit 1
+    fi
+done
+
+if [[ ! -f "$ENCRYPTED_KEY_FILE" ]]; then
+    echo "Encrypted key file not found. Run: ./rh-help --encrypt-key -e" >&2
+    exit 1
+fi
+
+get_passphrase
+if ! cipher decrypt < "$ENCRYPTED_KEY_FILE" > "${TMP_DIR}/api_key"; then
+    echo "Unable to complete the request." >&2
+    exit 1
+fi
+API_KEY="$(<"${TMP_DIR}/api_key")"
+unset PASSPHRASE
+
+# A wrong passphrase is not explicitly checked; the resulting bytes are simply
+# used as the API key, so the API will normally reject them.
+printf 'header = "x-goog-api-key: %s"\n' "$API_KEY" > "${TMP_DIR}/curl.conf"
+unset API_KEY
+
+REQUEST_BODY="$(jq -n --arg prompt "$PROMPT" '{
+    contents: [{ parts: [{text: $prompt}] }]
+}')"
+
+if ! HTTP_CODE="$(curl -sS \
+    --config "${TMP_DIR}/curl.conf" \
+    -o "${TMP_DIR}/response.json" \
+    -w "%{http_code}" \
+    -X POST "$API_URL" \
+    -H "Content-Type: application/json" \
+    -d "$REQUEST_BODY")"; then
+    echo "Connection failed." >&2
+    exit 1
+fi
+
+if [[ "$HTTP_CODE" != "200" ]]; then
+    echo "Gemini API Error ($HTTP_CODE):" >&2
+    jq -r '.error.message // .' "${TMP_DIR}/response.json" >&2
+    exit 1
+fi
+
+jq -r '[.candidates[0].content.parts[]?.text // empty] | join("\n")' "${TMP_DIR}/response.json"
